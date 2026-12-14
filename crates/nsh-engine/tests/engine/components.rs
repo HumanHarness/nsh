@@ -369,6 +369,44 @@ fn a_components_keyed_children_keep_their_rows() {
     assert!(!removed, "the moved row stays in its wrapper");
 }
 
+const HELD: &str = r#"import { mount, signal, View } from "nsh";
+import { Live } from "test/ui";
+
+const shown = signal(true);
+// JS keeps the node after its branch goes.
+const held: unknown[] = [];
+setTimeout(() => shown.set(false), 0);
+
+mount(() => (
+  <View>
+    <If when={shown()}>
+      <Live ref={(node) => held.push(node)} />
+    </If>
+  </View>
+));
+"#;
+
+/// A Rust component JS made ends with the owner it was made under (its
+/// branch going), though JS still holds its node: its cleanup does not wait
+/// for the node to be collected, which a browser may do much later.
+#[test]
+fn a_component_ends_with_its_owner_while_js_holds_its_node() {
+    use std::sync::atomic::Ordering;
+    let (_engine, rx) = start(HELD);
+    rx.recv_timeout(Duration::from_secs(5))
+        .expect("first frame");
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while crate::test_ui::MADE.load(Ordering::SeqCst) == 0
+        || crate::test_ui::LIVE.load(Ordering::SeqCst) != 0
+    {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the component outlived its branch"
+        );
+        let _ = rx.recv_timeout(Duration::from_millis(50));
+    }
+}
+
 const ANSWERED_PICK: &str = r#"import { mount, signal } from "nsh";
 import { Pick } from "test/ui";
 

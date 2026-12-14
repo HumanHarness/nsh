@@ -18,7 +18,9 @@ export function createComponents(invoke, values, reactive, dom) {
     states.set(node, state);
     if (spec.events.length || spec.lazy || spec.props.some(p => p.kind === "renderer")) invoke(305, [node, "onNativeEvent", true]);
     const disposeRender = entry => { invoke(306, [node, entry.holder]); entry.dispose(); };
-    reactive.cleanup(() => { for (const entries of state.renders.values()) for (const entry of entries.values()) disposeRender(entry); state.renders.clear(); });
+    // The component ends with the owner it is made under (a row or branch that goes), as on QuickJS: the browser
+    // frees its node only when it collects it, which may be much later or never while JS holds it (a `ref`).
+    reactive.cleanup(() => { for (const entries of state.renders.values()) for (const entry of entries.values()) disposeRender(entry); state.renders.clear(); invoke(316, [node]); });
     let anchor = null;
     for (const prop of spec.props) {
       if (prop.kind !== "slot" || !(prop.name in props)) continue;

@@ -1544,6 +1544,19 @@ test("a Rust renderer of a pair gets the pair as two arguments", { skip: !path }
   dispose(); close();
 });
 
+test("a Rust component ends with the owner it was made under, though JS still holds its node", { skip: !path }, async () => {
+  const { api, values, invoke, dom, close } = await fixture();
+  const ended = [];
+  const components = createComponents((op, args) => { if (op === 316) ended.push(values.nodeIds.get(args[0])); return invoke(op, args); }, values, api, dom);
+  const Component = components.make({ name: "Fixture", id: 0, props: [], events: [], methods: [], hostProps: [] }, () => {});
+  let node, dispose;
+  api.root(stop => { dispose = stop; node = Component({}); });
+  assert.deepEqual(ended, []);
+  dispose();
+  assert.deepEqual(ended, [values.nodeIds.get(node)]);
+  close();
+});
+
 test("cleanup returns its callback and permits an unowned registration", { skip: !path }, async () => {
   const { api, close } = await fixture();
   let calls = 0;

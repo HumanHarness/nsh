@@ -28,7 +28,8 @@ pub(crate) fn registry() -> Registry {
         .register::<Sheet>()
         .register::<Shortcut>()
         .register::<WindowArea>()
-        .register::<HidesTitleBar>();
+        .register::<HidesTitleBar>()
+        .register::<Live>();
     registry
 }
 
@@ -587,4 +588,25 @@ pub(crate) fn WindowArea() -> impl IntoElement {
             area.right.0
         )
     })
+}
+
+// --- Live: a component whose cleanup the tests count -------------------------
+
+/// How many [`Live`] components were made.
+pub(crate) static MADE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+/// How many [`Live`] components are made and not cleaned up yet.
+pub(crate) static LIVE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Counts itself in [`MADE`], and in [`LIVE`] while it lives, as a
+/// component that registers with something outside it (a group's panel)
+/// does.
+#[component]
+pub(crate) fn Live() -> impl IntoElement {
+    use std::sync::atomic::Ordering;
+    MADE.fetch_add(1, Ordering::SeqCst);
+    LIVE.fetch_add(1, Ordering::SeqCst);
+    cleanup(|| {
+        LIVE.fetch_sub(1, Ordering::SeqCst);
+    });
+    view()
 }

@@ -280,7 +280,11 @@ bindings, and pushes `Op`s into a queue the core applies, exactly as JS's ops ar
    signals; the graph runs the dependent bindings in one batch; their ops are applied before the commit.
 3. A prop from JS writes the prop's signal in the same way.
 4. Releasing the host disposes the component's owner: its bindings, its tasks and timers, its back listeners and its
-   child components.
+   child components. A host JS made is ended sooner, with the JS owner it was made under (`Op::EndComponent`, queued
+   by that owner's cleanup on QuickJS and in the browser): a row or branch that goes ends its components at once,
+   though JS may hold their nodes (a `ref`) and a garbage collector frees them only when it runs. A browser may do
+   that much later, and what a component's cleanup undoes (a panel registered with its group, its key bindings) must
+   not wait for it. The node, ended, stays an empty view until it is released.
 
 A Rust signal write replaces the value in its existing allocation when the graph is its only owner. A write inside
 a `with` read uses separate storage so the reader keeps the value it started with. A shader view's bound attributes
