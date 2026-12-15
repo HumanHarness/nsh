@@ -101,6 +101,17 @@ impl GpuViews {
     }
 
     /// Never: nothing renders.
+    pub fn waits_on_gpu(&self) -> bool {
+        false
+    }
+
+    /// `false`: no device to tell (`f` dropped).
+    pub fn when_done(&self, f: impl FnOnce() + Send + 'static) -> bool {
+        drop(f);
+        false
+    }
+
+    /// Never: nothing renders.
     pub fn due_out_of_sight(&self) -> bool {
         false
     }
