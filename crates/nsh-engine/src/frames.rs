@@ -213,7 +213,7 @@ pub(crate) fn window_config(
     ]
     .into_iter()
     .find(|f| caps.formats.contains(f))
-    .or_else(|| caps.formats.iter().copied().find(|f| !f.is_srgb()))
+    .or_else(|| caps.formats.iter().copied().find(|f| !f.has_srgb_suffix()))
     .or_else(|| caps.formats.first().copied())?;
     let present_mode = if caps.present_modes.contains(&wgpu::PresentMode::Mailbox) {
         wgpu::PresentMode::Mailbox
@@ -770,6 +770,7 @@ fn target(device: &wgpu::Device, format: PixelFormat, width: u32, height: u32) -
         format: texture_format(format),
         usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
         view_formats: &[],
+        texture_binding_view_dimension: None,
     });
     let stride = (width * 4).next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
     let readback = || Readback {

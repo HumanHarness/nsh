@@ -397,6 +397,8 @@ fn slot(device: &wgpu::Device, raw: &ID3D12Device, width: u32, height: u32) -> O
             size,
             1,
             1,
+            // the texture holds the resource itself: nothing else to release with it
+            None,
         )
     };
     // SAFETY: the descriptor says what `hal_texture` is. wgpu takes it as
@@ -416,6 +418,7 @@ fn slot(device: &wgpu::Device, raw: &ID3D12Device, width: u32, height: u32) -> O
                     | wgpu::TextureUsages::TEXTURE_BINDING
                     | wgpu::TextureUsages::COPY_SRC,
                 view_formats: &[],
+                texture_binding_view_dimension: None,
             },
             wgpu::TextureUses::UNINITIALIZED,
         )
