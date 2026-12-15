@@ -288,10 +288,11 @@ fn start(surface: &Rc<Surface>) {
     }
     surface.gpu.borrow().ticking.store(true, Ordering::SeqCst);
     surface.add_draw_callback(|surface, _| {
-        let mut go_on = frame(surface);
+        let mut go_on = frame(surface) && !rest_on_gpu(surface);
         if !go_on {
             // Clear `ticking` first, then re-check once to close the window
-            // with `on_ready` checking `ticking`.
+            // with `on_ready` checking `ticking`. Frames only on the GPU
+            // need no tick: the GPU tells when they are done.
             surface.gpu.borrow().ticking.store(false, Ordering::SeqCst);
             let trailing = {
                 let mut gpu = surface.gpu.borrow_mut();
@@ -300,7 +301,10 @@ fn start(surface: &Rc<Surface>) {
                     .as_mut()
                     .map(GpuViews::take_events)
                     .unwrap_or_default();
-                let more = gpu.views.as_ref().is_some_and(GpuViews::wants_frame);
+                let more = gpu
+                    .views
+                    .as_ref()
+                    .is_some_and(|v| v.wants_frame() && !v.waits_on_gpu());
                 (events, more)
             };
             send_events(surface, trailing.0);
@@ -311,6 +315,29 @@ fn start(surface: &Rc<Surface>) {
         }
         go_on
     });
+}
+
+/// Lets the display link rest while the views only wait for frames the GPU
+/// still renders, asking the GPU to tell the main thread once they are
+/// done ([`ready`] collects them then); whether it rests. A renderer that
+/// draws at its own pace ([`nsh_gpu::GpuWaker`]) thus costs display frames
+/// only to show its frames, not while they are drawn.
+fn rest_on_gpu(surface: &Surface) -> bool {
+    let gpu = surface.gpu.borrow();
+    let Some(views) = gpu.views.as_ref() else {
+        return false;
+    };
+    if !views.waits_on_gpu() {
+        return false;
+    }
+    let key = surface.key();
+    views.when_done(move || {
+        DispatchQueue::main().exec_async(move || {
+            if let Some(surface) = Surface::with_key(key) {
+                ready(&surface);
+            }
+        });
+    })
 }
 
 /// One frame of the clock: asks for the frames due, shows those done,

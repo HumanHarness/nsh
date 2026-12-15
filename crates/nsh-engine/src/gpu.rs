@@ -175,6 +175,14 @@ struct Shared {
     waker_gen: AtomicUsize,
     /// Out of sight ([`GpuViews::set_hidden`]): rendered once it shows.
     hidden: AtomicBool,
+    /// A frame was asked of the render thread ([`GpuViews::tick`]) and its
+    /// round is not over: the render thread wakes the main thread when it
+    /// is, so a view whose renderer does not animate needs no display
+    /// frames meanwhile.
+    asked: AtomicBool,
+    /// Its renderer animates (renders on every display frame), as the
+    /// render thread last saw.
+    animates: AtomicBool,
     /// Android: its frames have a window to go to
     /// ([`GpuViews::show_on_window`]); set by the render thread once it made
     /// a surface on it, cleared when it let go of it. Without one it renders
@@ -290,7 +298,15 @@ struct View {
 
 impl View {
     fn needs_render(&self) -> bool {
-        self.due() && !self.shared.hidden.load(Ordering::Acquire)
+        self.due() && !self.shared.hidden.load(Ordering::Acquire) && !self.awaits_round()
+    }
+
+    /// A frame was asked of a renderer that does not animate and the render
+    /// thread has yet to end its round, which wakes the main thread: the
+    /// display clock need not run for it meanwhile. One that animates is
+    /// asked on every display frame, as before.
+    fn awaits_round(&self) -> bool {
+        self.shared.asked.load(Ordering::SeqCst) && !self.shared.animates.load(Ordering::Acquire)
     }
 
     /// A frame is due and it could show one, in sight or not.
@@ -569,9 +585,54 @@ impl GpuViews {
                 }
             }
         }
-        if self.views.values().any(View::needs_render) {
+        let mut asked = false;
+        for view in self.views.values().filter(|v| v.needs_render()) {
+            view.shared.asked.store(true, Ordering::SeqCst);
+            asked = true;
+        }
+        if asked {
             self.send(Command::Frame);
         }
+    }
+
+    /// Whether the views want display frames only to collect frames the
+    /// GPU still renders: a backend that can hear when it is done
+    /// ([`Self::when_done`]) lets its display clock rest meanwhile.
+    pub fn waits_on_gpu(&self) -> bool {
+        let mut on_gpu = false;
+        for v in self.views.values() {
+            if v.needs_render() {
+                return false;
+            }
+            let Some(frames) = v.shared.try_frames() else {
+                return false;
+            };
+            if frames.presentation == Presentation::ClearPending
+                || (!has_area(v.pixels) && frames.presentation == Presentation::Frame)
+            {
+                return false;
+            }
+            match frames.target.on_gpu() {
+                Some(true) => on_gpu = true,
+                Some(false) => {}
+                // A frame done, or on its way in a way only a poll tells.
+                None => return false,
+            }
+        }
+        on_gpu
+    }
+
+    /// Calls `f`, on a thread of the GPU driver's, once the GPU finished the
+    /// frames submitted so far: a backend ticks then to collect them
+    /// instead of on every display frame while [`Self::waits_on_gpu`].
+    /// `false` (and `f` dropped) where the device cannot tell.
+    pub fn when_done(&self, f: impl FnOnce() + Send + 'static) -> bool {
+        #[cfg(target_vendor = "apple")]
+        if let Some(Some(device)) = self.worker.as_ref().and_then(|w| w.device.get()) {
+            return crate::shader_surfaces::when_done(&device.queue, f);
+        }
+        drop(f);
+        false
     }
 
     /// The events the renderers emitted since the last call: the view,
@@ -681,10 +742,10 @@ impl Drop for RenderView {
 
 impl RenderView {
     fn update_due(&self) {
+        let animates = self.renderer.as_ref().is_some_and(|r| r.animating());
         let due = self.renderer.is_some()
-            && (self.dirty
-                || self.shared.external_dirty.load(Ordering::Acquire)
-                || self.renderer.as_ref().is_some_and(|r| r.animating()));
+            && (self.dirty || self.shared.external_dirty.load(Ordering::Acquire) || animates);
+        self.shared.animates.store(animates, Ordering::Release);
         self.shared.due.store(due, Ordering::Release);
     }
 }
@@ -833,6 +894,7 @@ fn run(
         let Some(device) = device else {
             for view in views.values() {
                 view.shared.due.store(false, Ordering::Release);
+                view.shared.asked.store(false, Ordering::SeqCst);
             }
             continue;
         };
@@ -848,6 +910,11 @@ fn run(
         }
         if ready {
             let _ = device.device.poll(wgpu::PollType::Poll);
+        }
+        // The round is over: a main thread that waited for it (`asked`)
+        // hears of it below, and asks again if a frame is still due.
+        for view in views.values() {
+            ready |= view.shared.asked.swap(false, Ordering::SeqCst);
         }
         if !events.is_empty() {
             outbox
@@ -1638,6 +1705,85 @@ mod tests {
         waker2.wake();
         assert_eq!(wakes.load(Ordering::Relaxed), wakes_after_remove);
         assert!(!views.wants_frame());
+    }
+
+    /// A renderer that does not animate and holds each frame until let go.
+    struct Held {
+        go: Arc<(Mutex<u32>, std::sync::Condvar)>,
+        waker: Arc<Mutex<Option<GpuWaker>>>,
+    }
+
+    impl GpuRenderer for Held {
+        fn prepare(&mut self, cx: &GpuContext<'_>) {
+            *self.waker.lock().unwrap() = Some(cx.waker());
+        }
+
+        fn render(&mut self, _: &mut GpuFrame<'_>) {
+            let (lock, cvar) = &*self.go;
+            let mut left = lock.lock().unwrap();
+            while *left == 0 {
+                left = cvar.wait(left).unwrap();
+            }
+            *left -= 1;
+        }
+    }
+
+    #[test]
+    fn a_frame_asked_of_a_still_renderer_needs_no_ticks_until_its_round_ends() {
+        let mut views = GpuViews::new(PixelFormat::Rgba);
+        let wakes = Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let w = Arc::clone(&wakes);
+        views.on_ready(move || {
+            w.fetch_add(1, Ordering::SeqCst);
+        });
+        let go = Arc::new((Mutex::new(1), std::sync::Condvar::new()));
+        let waker = Arc::new(Mutex::new(None));
+        let (g, ws) = (Arc::clone(&go), Arc::clone(&waker));
+        views.set(
+            1,
+            Some(nsh_gpu::renderer_source(move || Held {
+                go: Arc::clone(&g),
+                waker: Arc::clone(&ws),
+            })),
+        );
+        views.set_size(1, size(px(2.0), px(2.0)), 1.0);
+        if !wait_for_frame(&mut views) {
+            return; // No GPU here.
+        }
+        let start = Instant::now();
+        while views.wants_frame() {
+            assert!(
+                start.elapsed() < Duration::from_secs(5),
+                "the first frame never settled"
+            );
+            views.tick(|_| {});
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        // Woken, it wants a tick, which asks the render thread for the frame.
+        let waker = waker.lock().unwrap().clone().expect("a waker");
+        waker.wake();
+        assert!(views.wants_frame());
+        views.tick(|_| {});
+        // The renderer holds the frame: no display frame is wanted meanwhile,
+        // a frame on the GPU aside.
+        std::thread::sleep(Duration::from_millis(20));
+        assert!(!views.wants_frame() || views.waits_on_gpu());
+        let before = wakes.load(Ordering::SeqCst);
+        // Let go, the round ends and the main thread hears of it.
+        {
+            let (lock, cvar) = &*go;
+            *lock.lock().unwrap() += 1;
+            cvar.notify_all();
+        }
+        let start = Instant::now();
+        while wakes.load(Ordering::SeqCst) == before {
+            assert!(
+                start.elapsed() < Duration::from_secs(5),
+                "no wake when the round ended"
+            );
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert!(wait_for_frame(&mut views), "the frame comes back");
     }
 
     #[test]

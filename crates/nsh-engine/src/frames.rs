@@ -626,6 +626,29 @@ impl FrameTarget {
         })
     }
 
+    /// Whether its frames on their way back are all still on the GPU
+    /// (`Some(true)`: a GPU completion handler can tell when they are done),
+    /// none is (`Some(false)`), or one is done or can only be told done by
+    /// a device poll (`None`: read back, or on Windows' surfaces).
+    pub(crate) fn on_gpu(&self) -> Option<bool> {
+        if self.target.as_ref().is_some_and(|t| {
+            t.readbacks
+                .iter()
+                .any(|r| r.state.load(Ordering::Acquire) != state::IDLE)
+        }) {
+            return None;
+        }
+        #[cfg(target_vendor = "apple")]
+        if let Some(surfaces) = &self.surfaces {
+            return surfaces.on_gpu();
+        }
+        #[cfg(windows)]
+        if self.surfaces.as_ref().is_some_and(|s| s.pending()) {
+            return None;
+        }
+        Some(false)
+    }
+
     /// The last frame collected (empty until one is, and while its frames
     /// go to surfaces; on Windows its serial still counts the frames shown
     /// on shared textures).

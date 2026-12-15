@@ -181,6 +181,20 @@ impl Surfaces {
         })
     }
 
+    /// Whether frames are rendering and none is done (`Some(true)`), none
+    /// is on its way (`Some(false)`), or one is done (`None`).
+    pub(crate) fn on_gpu(&self) -> Option<bool> {
+        let mut rendering = false;
+        for s in &self.slots {
+            match s.state.load(Ordering::Acquire) {
+                state::DONE => return None,
+                state::RENDERING => rendering = true,
+                _ => {}
+            }
+        }
+        Some(rendering)
+    }
+
     /// The surface of the frame shown.
     pub(crate) fn shown(&self) -> Option<&IOSurfaceRef> {
         self.shown.map(|i| &*self.slots[i].surface)
