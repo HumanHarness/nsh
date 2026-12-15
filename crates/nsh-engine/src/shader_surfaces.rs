@@ -278,7 +278,9 @@ fn slot(device: &wgpu::Device, width: u32, height: u32) -> Option<Slot> {
             None,
         )
     };
-    // SAFETY: the descriptor says what `hal_texture` is.
+    // SAFETY: the descriptor says what `hal_texture` is. wgpu takes it as
+    // initialized (`cleared`) and never clears it: its only first use is a
+    // render pass that clears it (`ShaderView::render`).
     let texture = unsafe {
         device.create_texture_from_hal::<wgpu::hal::api::Metal>(
             hal_texture,
@@ -297,8 +299,10 @@ fn slot(device: &wgpu::Device, width: u32, height: u32) -> Option<Slot> {
                     | wgpu::TextureUsages::TEXTURE_BINDING
                     | wgpu::TextureUsages::COPY_SRC,
                 view_formats: &[],
+                texture_binding_view_dimension: None,
             },
             wgpu::TextureUses::UNINITIALIZED,
+            true,
         )
     };
     Some(Slot {
