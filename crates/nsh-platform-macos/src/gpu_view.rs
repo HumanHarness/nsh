@@ -268,7 +268,17 @@ fn ready(surface: &Rc<Surface>) {
         }
     };
     send_events(surface, events);
-    start(surface);
+    // Off the display link, what the views want now is done at once: the
+    // frame due asked of the render thread, a frame the GPU finished shown.
+    // The link runs only while a view wants a frame on every display frame
+    // (its renderer animates), so a renderer drawing at its own pace costs
+    // no display frames.
+    if surface.gpu.borrow().ticking.load(Ordering::SeqCst) || !sync(surface, false) {
+        return;
+    }
+    if frame(surface, false) && !rest_on_gpu(surface) {
+        start(surface);
+    }
 }
 
 fn send_events(surface: &Surface, events: Vec<(NodeId, Arc<str>, JsonValue)>) {
@@ -288,7 +298,7 @@ fn start(surface: &Rc<Surface>) {
     }
     surface.gpu.borrow().ticking.store(true, Ordering::SeqCst);
     surface.add_draw_callback(|surface, _| {
-        let mut go_on = frame(surface) && !rest_on_gpu(surface);
+        let mut go_on = frame(surface, true) && !rest_on_gpu(surface);
         if !go_on {
             // Clear `ticking` first, then re-check once to close the window
             // with `on_ready` checking `ticking`. Frames only on the GPU
@@ -320,8 +330,8 @@ fn start(surface: &Rc<Surface>) {
 /// Lets the display link rest while the views only wait for frames the GPU
 /// still renders, asking the GPU to tell the main thread once they are
 /// done ([`ready`] collects them then); whether it rests. A renderer that
-/// draws at its own pace ([`nsh_gpu::GpuWaker`]) thus costs display frames
-/// only to show its frames, not while they are drawn.
+/// draws at its own pace ([`nsh_gpu::GpuWaker`]) thus costs no display
+/// frames while its frames are drawn.
 fn rest_on_gpu(surface: &Surface) -> bool {
     let gpu = surface.gpu.borrow();
     let Some(views) = gpu.views.as_ref() else {
@@ -342,8 +352,8 @@ fn rest_on_gpu(surface: &Surface) -> bool {
 
 /// One frame of the clock: asks for the frames due, shows those done,
 /// reports the events; whether to tick again.
-fn frame(surface: &Rc<Surface>) -> bool {
-    sync(surface, true);
+fn frame(surface: &Rc<Surface>, sight: bool) -> bool {
+    sync(surface, sight);
     let mut new = Vec::new();
     let events = {
         let mut gpu = surface.gpu.borrow_mut();
