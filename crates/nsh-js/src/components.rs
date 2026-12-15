@@ -1077,6 +1077,19 @@ fn render_component(
     // SAFETY: ours.
     unsafe { qjs::JS_FreeValue(cx, name) };
     r?;
+    // The component ends with the owner it is made under (a row or branch
+    // that goes), not when its node is freed: JS may hold the node longer
+    // (a `ref`, a cycle the collector has yet to find), and what the
+    // component's cleanups undo (a panel registered with its group, its
+    // key bindings) must not outlive the owner.
+    if let Some(id) = dom::node_id(cx, node) {
+        let mut cdata = [qjs::JS_NewFloat64(id as f64)];
+        // SAFETY: the function keeps a dup of `cdata`; the owner takes it.
+        let cleanup = unsafe {
+            qjs::JS_NewCFunctionData(cx, Some(end_component), 0, 0, 1, cdata.as_mut_ptr())
+        };
+        reactive::add_cleanup(cx, cleanup);
+    }
     // One holder per slot the app fills (props are fixed per JSX site).
     let mut anchor: Option<Owned> = None;
     for slot in spec.slots() {
@@ -1759,6 +1772,28 @@ impl Renders {
             Some((holder, n as u32))
         }
     }
+}
+
+/// The cleanup of every component: it ends with the owner it was made
+/// under ([`nsh_core::Op::EndComponent`]).
+unsafe extern "C" fn end_component(
+    ctx: *mut JsContext,
+    _this: JsValue,
+    _argc: c_int,
+    _argv: *mut JsValue,
+    _magic: c_int,
+    data: *mut JsValue,
+) -> JsValue {
+    let mut id = 0.0;
+    // SAFETY: one data value, the host's id as a number (`render_component`).
+    unsafe { qjs::JS_ToFloat64(ctx, &mut id, *data) };
+    crate::dom::shared(ctx)
+        .ops
+        .borrow_mut()
+        .push(nsh_core::Op::EndComponent {
+            host: id as nsh_core::NodeId,
+        });
+    UNDEFINED
 }
 
 /// The cleanup of a component with event handlers: its host's handled

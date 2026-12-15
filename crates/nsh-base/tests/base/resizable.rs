@@ -3,7 +3,7 @@
 //! panel hidden gives its space back, and the group's panels keep their
 //! proportions when it resizes.
 
-use std::time::Duration;
+use std::{cell::RefCell, rc::Rc, time::Duration};
 
 use nsh_base::{
     HandleEdge, ResizeHandleState, h_resizable, resizable_panel, resizable_panel_group,
@@ -1369,4 +1369,104 @@ fn disabling_desktop_divider_drops_focus_and_rejects_stray_focus() {
             .any(|(id, cmd)| *id == divider_id && *cmd == Command::Blur),
         "stray Focus on disabled desktop divider must blur"
     );
+}
+
+/// Panels made by an `each` from a list the app changes after the group
+/// is made: each reports its width by name, the group its sizes.
+#[component]
+fn Added() -> impl IntoElement {
+    let panels = signal(vec!["a", "b"]);
+    let widths = signal(String::new());
+    let reported = signal(String::from("none"));
+    let sizes = Rc::new(RefCell::new(std::collections::BTreeMap::<&str, f32>::new()));
+    let record = move |name: &'static str| {
+        let sizes = sizes.clone();
+        view().flex_1().on_layout(move |frame: &Bounds<Points>| {
+            let mut sizes = sizes.borrow_mut();
+            sizes.insert(name, frame.size.width.0.round());
+            widths.set(
+                sizes
+                    .iter()
+                    .map(|(name, width)| format!("{name}={width}"))
+                    .collect::<Vec<_>>()
+                    .join(" "),
+            );
+        })
+    };
+    let set = move |list: Vec<&'static str>| move || panels.set(list.clone());
+    view()
+        .child(
+            view().w(px(400.0)).h(px(100.0)).child(
+                h_resizable()
+                    .handle_class("w-px")
+                    .on_resize(move |sizes: &Vec<Points>| reported.set(shown(sizes)))
+                    .child(each(
+                        move || panels.get(),
+                        |name: &&str| *name,
+                        move |name, _| {
+                            let name = name.get_untracked();
+                            resizable_panel().test_id(name).child(record(name))
+                        },
+                    )),
+            ),
+        )
+        .child(text(move || format!("Widths {}", widths.get())))
+        .child(text(move || format!("Reported {}", reported.get())))
+        .child(
+            view()
+                .test_id("end")
+                .h(px(20.0))
+                .on_press(set(vec!["a", "b", "c"])),
+        )
+        .child(
+            view()
+                .test_id("middle")
+                .h(px(20.0))
+                .on_press(set(vec!["a", "c", "b"])),
+        )
+        .child(
+            view()
+                .test_id("replace")
+                .h(px(20.0))
+                .on_press(set(vec!["a", "c"])),
+        )
+}
+
+#[test]
+fn a_panel_added_after_the_group_is_made_gets_a_working_handle() {
+    for (button, ids) in [
+        ("end", ["a", "b", "c"]),
+        ("middle", ["a", "c", "b"]),
+        ("replace", ["a", "c", "c"]),
+    ] {
+        let mut app = start::<Added>();
+        app.wait_for("Reported none").unwrap();
+        let width = |app: &Headless, id: &str| {
+            app.screen()
+                .layout(&format!("id:{id}"))
+                .unwrap()
+                .unwrap()
+                .bounds
+                .size
+                .width
+                .0
+                .round()
+        };
+        assert_eq!(width(&app, "a"), 200.0, "{button}");
+        app.press(&format!("id:{button}")).unwrap();
+        let handles = if button == "replace" { 1 } else { 2 };
+        app.wait_until("handles", Duration::from_secs(5), |s| {
+            s.count("role:adjustable").unwrap() == handles
+        })
+        .unwrap();
+        let before: Vec<f32> = ids.iter().map(|id| width(&app, id)).collect();
+        eprintln!("{button}: before {before:?}");
+        // The last handle: the boundary the new panel made.
+        let handle = format!("role:adjustable >> nth={}", handles - 1);
+        app.drag(&handle, point(px(-30.0), px(0.0)), DragOptions::default())
+            .unwrap();
+        let after: Vec<f32> = ids.iter().map(|id| width(&app, id)).collect();
+        eprintln!("{button}: after {after:?} {:?}", app.screen().texts());
+        assert!(!app.shows("Reported none"), "{button}: no onResize");
+    }
 }

@@ -3973,6 +3973,7 @@
 			reactive.cleanup(() => {
 				for (const entries of state.renders.values()) for (const entry of entries.values()) disposeRender(entry);
 				state.renders.clear();
+				invoke(316, [node]);
 			});
 			let anchor = null;
 			for (const prop of spec.props) {

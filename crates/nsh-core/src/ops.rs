@@ -4786,6 +4786,15 @@ pub enum Op {
         /// Node id.
         id: NodeId,
     },
+    /// The JS owner a Rust component's host was made under ended (the row,
+    /// branch or component that rendered it went): the component ends with
+    /// it, its cleanups run and its view goes, as when the host is
+    /// released. The node stays until released: JS may still hold it (a
+    /// `ref`), and a garbage collector frees it whenever it runs.
+    EndComponent {
+        /// The component's host.
+        host: NodeId,
+    },
     /// An animation graph change, forwarded to the platform in order.
     Animation(AnimationOp),
     /// An imperative call on a node's native view.
