@@ -108,6 +108,11 @@ impl Sink {
 }
 
 impl MountSink for Sink {
+    /// Tab follows the tree, not the paint order `zIndex` changes (#6276).
+    fn needs_tree_order_on_restack(&self) -> bool {
+        true
+    }
+
     fn submit(&self, batch: MountBatch) {
         self.send(Message::Batch(batch, None));
     }
@@ -405,6 +410,10 @@ pub(crate) struct Surface {
     /// The app's appearance (`nsh.json`, `setColorScheme`): the color
     /// scheme is the system's resolved with it ([`crate::system`]).
     pub(crate) appearance: Cell<nsh_core::platform::Appearance>,
+    /// The embedding app's light or dark mode
+    /// ([`crate::AppView::set_appearance`]), which stands in for the
+    /// system's (`None`: the system's).
+    pub(crate) host_dark: Cell<Option<bool>>,
     /// The embedding app's locale and text size, standing in for the
     /// system's ([`crate::AppView::set_locale`], `set_font_scale`).
     pub(crate) host_environment: Cell<nsh_core::platform::HostEnvironment>,
@@ -566,6 +575,7 @@ impl Surface {
             environment: Cell::new(environment),
             app_font_scale: Cell::default(),
             appearance: Cell::default(),
+            host_dark: Cell::new(None),
             host_environment: Cell::default(),
             host_tokens: RefCell::new(None),
             js_frame: Cell::new(false),
@@ -1731,6 +1741,7 @@ impl Surface {
         // animated values): they run once the batch is applied, the mounter
         // free.
         let mut notifications = Vec::new();
+        self.mounter.borrow_mut().begin_batch();
         for item in &batch.items {
             self.anim.borrow_mut().apply(item);
             if let MountItem::Command {
@@ -1757,6 +1768,7 @@ impl Surface {
                         ..
                     }
                 ) {
+                    self.mounter.borrow_mut().flush_unparents();
                     self.anim.borrow_mut().write(&self.mounter.borrow());
                 }
                 self.mounter.borrow_mut().apply(self, item);

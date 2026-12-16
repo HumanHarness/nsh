@@ -798,6 +798,8 @@ version = "0.13.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "af491d569909a7e4dee0ad7db7f5341fef5c614d5b8ec8cf765732aba3cff681"
 dependencies = [
+ "serde",
+ "termcolor",
  "unicode-width",
 ]
 
@@ -853,14 +855,22 @@ dependencies = [
 
 [[package]]
 name = "compat-app-dirs"
-version = "0.9.0"
+version = "0.10.0"
 dependencies = [
  "nsh-core",
 ]
 
 [[package]]
+name = "compat-generic-maps"
+version = "0.10.0"
+dependencies = [
+ "nsh-core",
+ "serde_json",
+]
+
+[[package]]
 name = "compat-tagged-enum"
-version = "0.9.0"
+version = "0.10.0"
 dependencies = [
  "nsh-core",
  "serde_json",
@@ -1564,7 +1574,7 @@ dependencies = [
 
 [[package]]
 name = "example-embed-gpui"
-version = "0.9.0"
+version = "0.10.0"
 
 [[package]]
 name = "fancy-regex"
@@ -1875,7 +1885,7 @@ dependencies = [
 
 [[package]]
 name = "gallery-native"
-version = "0.9.0"
+version = "0.10.0"
 dependencies = [
  "env_logger",
  "log",
@@ -3540,7 +3550,7 @@ dependencies = [
 
 [[package]]
 name = "nsh-base"
-version = "0.9.0"
+version = "0.10.0"
 dependencies = [
  "chrono",
  "html5ever",
@@ -3574,7 +3584,7 @@ dependencies = [
 
 [[package]]
 name = "nsh-bundler"
-version = "0.9.0"
+version = "0.10.0"
 dependencies = [
  "anyhow",
  "dunce",
@@ -3604,7 +3614,7 @@ dependencies = [
 
 [[package]]
 name = "nsh-cli"
-version = "0.9.0"
+version = "0.10.0"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -3650,7 +3660,7 @@ dependencies = [
 
 [[package]]
 name = "nsh-core"
-version = "0.9.0"
+version = "0.10.0"
 dependencies = [
  "cap-std",
  "crc32fast",
@@ -3693,7 +3703,7 @@ dependencies = [
 
 [[package]]
 name = "nsh-dev"
-version = "0.9.0"
+version = "0.10.0"
 dependencies = [
  "axum",
  "base64 0.22.1",
@@ -3710,7 +3720,7 @@ dependencies = [
 
 [[package]]
 name = "nsh-engine"
-version = "0.9.0"
+version = "0.10.0"
 dependencies = [
  "block2",
  "crossbeam-channel",
@@ -3744,7 +3754,7 @@ dependencies = [
 
 [[package]]
 name = "nsh-extra"
-version = "0.9.0"
+version = "0.10.0"
 dependencies = [
  "block2",
  "dispatch2",
@@ -3774,16 +3784,21 @@ dependencies = [
 
 [[package]]
 name = "nsh-gpu"
-version = "0.9.0"
+version = "0.10.0"
 dependencies = [
+ "js-sys",
+ "log",
  "nsh-core",
  "serde_json",
+ "wasm-bindgen",
+ "wasm-bindgen-futures",
+ "web-sys",
  "wgpu",
 ]
 
 [[package]]
 name = "nsh-i18n"
-version = "0.9.0"
+version = "0.10.0"
 dependencies = [
  "jiff-tzdb",
  "rust-i18n-support",
@@ -3801,7 +3816,7 @@ dependencies = [
 
 [[package]]
 name = "nsh-ios-app"
-version = "0.9.0"
+version = "0.10.0"
 dependencies = [
  "log",
  "nsh-base",
@@ -3812,7 +3827,7 @@ dependencies = [
 
 [[package]]
 name = "nsh-ios-host"
-version = "0.9.0"
+version = "0.10.0"
 dependencies = [
  "log",
  "nsh-base",
@@ -3823,7 +3838,7 @@ dependencies = [
 
 [[package]]
 name = "nsh-js"
-version = "0.9.0"
+version = "0.10.0"
 dependencies = [
  "brotli",
  "flate2",
@@ -3853,7 +3868,7 @@ dependencies = [
 
 [[package]]
 name = "nsh-linux-app"
-version = "0.9.0"
+version = "0.10.0"
 dependencies = [
  "log",
  "nsh-base",
@@ -3865,7 +3880,7 @@ dependencies = [
 
 [[package]]
 name = "nsh-linux-host"
-version = "0.9.0"
+version = "0.10.0"
 dependencies = [
  "log",
  "nsh-base",
@@ -3876,7 +3891,7 @@ dependencies = [
 
 [[package]]
 name = "nsh-macos-app"
-version = "0.9.0"
+version = "0.10.0"
 dependencies = [
  "log",
  "nsh-base",
@@ -3891,7 +3906,7 @@ dependencies = [
 
 [[package]]
 name = "nsh-macos-host"
-version = "0.9.0"
+version = "0.10.0"
 dependencies = [
  "log",
  "nsh-base",
@@ -3905,7 +3920,7 @@ dependencies = [
 
 [[package]]
 name = "nsh-macros"
-version = "0.9.0"
+version = "0.10.0"
 dependencies = [
  "imagesize",
  "log",
@@ -3919,7 +3934,7 @@ dependencies = [
 
 [[package]]
 name = "nsh-package"
-version = "0.9.0"
+version = "0.10.0"
 dependencies = [
  "base64 0.22.1",
  "ed25519-dalek",
@@ -3932,7 +3947,7 @@ dependencies = [
 
 [[package]]
 name = "nsh-platform-android"
-version = "0.9.0"
+version = "0.10.0"
 dependencies = [
  "jni 0.21.1",
  "jni 0.22.4",
@@ -3953,7 +3968,7 @@ dependencies = [
 
 [[package]]
 name = "nsh-platform-apple"
-version = "0.9.0"
+version = "0.10.0"
 dependencies = [
  "block2",
  "cc",
@@ -3978,7 +3993,7 @@ dependencies = [
 
 [[package]]
 name = "nsh-platform-ios"
-version = "0.9.0"
+version = "0.10.0"
 dependencies = [
  "block2",
  "dispatch2",
@@ -4008,7 +4023,7 @@ dependencies = [
 
 [[package]]
 name = "nsh-platform-linux"
-version = "0.9.0"
+version = "0.10.0"
 dependencies = [
  "crossbeam-channel",
  "gtk4",
@@ -4030,7 +4045,7 @@ dependencies = [
 
 [[package]]
 name = "nsh-platform-macos"
-version = "0.9.0"
+version = "0.10.0"
 dependencies = [
  "block2",
  "crossbeam-channel",
@@ -4061,7 +4076,7 @@ dependencies = [
 
 [[package]]
 name = "nsh-platform-tui"
-version = "0.9.0"
+version = "0.10.0"
 dependencies = [
  "base64 0.22.1",
  "crossbeam-channel",
@@ -4083,7 +4098,7 @@ dependencies = [
 
 [[package]]
 name = "nsh-platform-web"
-version = "0.9.0"
+version = "0.10.0"
 dependencies = [
  "brotli",
  "crc32c",
@@ -4110,7 +4125,7 @@ dependencies = [
 
 [[package]]
 name = "nsh-platform-windows"
-version = "0.9.0"
+version = "0.10.0"
 dependencies = [
  "crossbeam-channel",
  "image",
@@ -4133,7 +4148,7 @@ dependencies = [
 
 [[package]]
 name = "nsh-testing"
-version = "0.9.0"
+version = "0.10.0"
 dependencies = [
  "base64 0.22.1",
  "crossbeam-channel",
@@ -4156,7 +4171,7 @@ dependencies = [
 
 [[package]]
 name = "nsh-tui-host"
-version = "0.9.0"
+version = "0.10.0"
 dependencies = [
  "base64 0.22.1",
  "clap",
@@ -4177,11 +4192,12 @@ dependencies = [
 
 [[package]]
 name = "nsh-updater"
-version = "0.9.0"
+version = "0.10.0"
 dependencies = [
  "base64 0.22.1",
  "ed25519-dalek",
  "flate2",
+ "log",
  "nsh-package",
  "semver",
  "serde",
@@ -4195,7 +4211,7 @@ dependencies = [
 
 [[package]]
 name = "nsh-windows-app"
-version = "0.9.0"
+version = "0.10.0"
 dependencies = [
  "log",
  "nsh-base",
@@ -4207,7 +4223,7 @@ dependencies = [
 
 [[package]]
 name = "nsh-windows-host"
-version = "0.9.0"
+version = "0.10.0"
 dependencies = [
  "log",
  "nsh-base",
@@ -5430,7 +5446,7 @@ dependencies = [
 
 [[package]]
 name = "post-editor-native"
-version = "0.9.0"
+version = "0.10.0"
 dependencies = [
  "nsh-base",
  "nsh-core",
@@ -5574,9 +5590,9 @@ dependencies = [
 
 [[package]]
 name = "quickjs-jit"
-version = "0.14.2"
+version = "0.15.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f5f4423709e8709eb3ee02d23b30fba4cc6f3ab0ee90c3fc08edfb968b3c8b73"
+checksum = "5552f951bcbb65b91b5ce8f417bd7b59cdd054d9c1d7fda33016eadcb90de8ae"
 dependencies = [
  "quickjs-jit-core",
  "quickjs-jit-macro",
@@ -5584,9 +5600,9 @@ dependencies = [
 
 [[package]]
 name = "quickjs-jit-core"
-version = "0.14.2"
+version = "0.15.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c3dbd3a4da98e06d0bbc0f65a4719155b7923461194c3b26860b87e1568aff09"
+checksum = "1f6659e545b5e5b0b8d5d14599d5dadc6d7f95bba9e9ae86ace8eedde771a783"
 dependencies = [
  "async-lock",
  "half",
@@ -5597,9 +5613,9 @@ dependencies = [
 
 [[package]]
 name = "quickjs-jit-macro"
-version = "0.14.2"
+version = "0.15.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0e8f4ad21cdeaceb5e65e5b8ae8a3695a4a1b4e368a5dc65709da27d03110bbb"
+checksum = "07229f54b3272ecd782c96f6a125ce5b280e9e808b937f1eb588b347076f6b5c"
 dependencies = [
  "convert_case 0.12.0",
  "indexmap",
@@ -5612,9 +5628,9 @@ dependencies = [
 
 [[package]]
 name = "quickjs-jit-stdlib"
-version = "0.14.2"
+version = "0.15.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a3ad9800d6824112e3d1032078c8e8bcabc47870bbedc858ef6b6fae12de3070"
+checksum = "57eff8e2f3fae473d957dff1bd7655cf492fb21bcc195abcf680493d135b4ea7"
 dependencies = [
  "aes",
  "aes-gcm",
@@ -5671,9 +5687,9 @@ dependencies = [
 
 [[package]]
 name = "quickjs-jit-sys"
-version = "0.14.2"
+version = "0.15.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "44983d24261238e3db9f543729c1ec806dc199f7dd360560699498608ff7cfb8"
+checksum = "7eb4d437ca0d3bc01479e085358e0498ecf42b07c33bc55c0d9007a04dafce23"
 dependencies = [
  "bindgen",
  "cc",
@@ -6568,7 +6584,7 @@ dependencies = [
 
 [[package]]
 name = "rust-exports-native"
-version = "0.9.0"
+version = "0.10.0"
 dependencies = [
  "nsh-base",
  "nsh-core",
@@ -7410,7 +7426,7 @@ checksum = "adb6935a6f5c20170eeceb1a3835a49e12e19d792f6dd344ccc76a985ca5a6ca"
 
 [[package]]
 name = "tasks-rs"
-version = "0.9.0"
+version = "0.10.0"
 dependencies = [
  "env_logger",
  "nsh-base",
@@ -8295,6 +8311,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "web-gpu-view-fixture"
+version = "0.10.0"
+dependencies = [
+ "nsh-core",
+ "nsh-gpu",
+ "serde_json",
+]
+
+[[package]]
 name = "web-sys"
 version = "0.3.106"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -8387,6 +8412,7 @@ dependencies = [
  "hashbrown 0.17.1",
  "js-sys",
  "log",
+ "naga",
  "profiling",
  "raw-window-handle",
  "smallvec",
@@ -9028,7 +9054,7 @@ checksum = "ec7a2a501ed189703dba8b08142f057e887dfc4b2cc4db2d343ac6376ba3e0b9"
 
 [[package]]
 name = "xtask"
-version = "0.9.0"
+version = "0.10.0"
 dependencies = [
  "anyhow",
  "clap",

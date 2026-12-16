@@ -276,14 +276,27 @@ pub(crate) fn appearance_changed(surface: &Rc<Surface>) {
             .any(|w| w.as_ptr() == Rc::as_ptr(surface))
     });
     if watched {
-        if surface.appearance.get() == nsh_core::platform::Appearance::System {
+        if appearance(surface) == nsh_core::platform::Appearance::System {
             crate::popup::set_appearance(surface, None);
         }
         update(surface);
     }
 }
 
-/// The color scheme: the app's appearance, else the root view's.
+/// The appearance AppKit is given for the surface: the app's own
+/// (`nsh.json`, `setColorScheme`), else the embedding app's
+/// ([`crate::AppView::set_appearance`]), else `System`: the host window's.
+pub(crate) fn appearance(surface: &Surface) -> nsh_core::platform::Appearance {
+    use nsh_core::platform::Appearance;
+    match (surface.appearance.get(), surface.host_dark.get()) {
+        (Appearance::System, Some(true)) => Appearance::Dark,
+        (Appearance::System, Some(false)) => Appearance::Light,
+        (appearance, _) => appearance,
+    }
+}
+
+/// The color scheme: the app's appearance, else the embedding app's, else
+/// the root view's.
 pub(crate) fn color_scheme(surface: &Surface) -> ColorScheme {
     let system = if surface
         .root
@@ -297,7 +310,7 @@ pub(crate) fn color_scheme(surface: &Surface) -> ColorScheme {
     } else {
         ColorScheme::Light
     };
-    surface.appearance.get().resolve(system)
+    appearance(surface).resolve(system)
 }
 
 /// Starts following the system's settings.
@@ -594,6 +607,13 @@ pub(crate) fn host_environment_changed(surface: &Surface) {
     update(surface);
 }
 
+/// The embedding app set its appearance ([`crate::AppView::set_appearance`]):
+/// AppKit's views and the environment follow, unless the app set its own.
+pub(crate) fn host_appearance_changed(surface: &Surface) {
+    apply_appearance(surface);
+    update(surface);
+}
+
 /// `nsh test --target macos` started driving the surface: its lifecycle
 /// no longer follows a locked screen (`lifecycle`).
 #[cfg(feature = "dev")]
@@ -822,8 +842,8 @@ fn preferred_languages(locale: Locale) -> Languages {
 
 /// The user's locale settings (`localeSettings()`): the preferred languages
 /// (`locale` alone when the list names none), the time zone, and System
-/// Settings' time format, first day of the week, measurement system and
-/// temperature unit, over the region's.
+/// Settings' time format, short date format, first day of the week,
+/// measurement system and temperature unit, over the region's.
 fn locale_settings(user_locale: Locale) -> LocaleSettings {
     let locale = NSLocale::currentLocale();
     let mut preferences = LocaleSettings::parse(&locale.localeIdentifier().to_string());
@@ -841,6 +861,9 @@ fn locale_settings(user_locale: Locale) -> LocaleSettings {
         && !preferences.hour_cycle.twelve_hour()
     {
         preferences.hour_cycle = HourCycle::H12;
+    }
+    if let Some(pattern) = nsh_platform_apple::locale::short_date_pattern(&locale) {
+        preferences.short_date_pattern = pattern;
     }
     // From 1 for Sunday to 7 for Saturday.
     let first = match NSCalendar::currentCalendar().firstWeekday() {
@@ -1123,7 +1146,7 @@ pub(crate) fn set_appearance(surface: &Rc<Surface>, appearance: nsh_core::platfo
 /// app's alone. `System` clears them all: they follow the host window's or
 /// the system's again.
 pub(crate) fn apply_appearance(surface: &Surface) {
-    let appearance = ns_appearance(surface.appearance.get());
+    let appearance = ns_appearance(appearance(surface));
     surface.root.ns().setAppearance(appearance.as_deref());
     crate::window::set_appearance(surface, appearance.as_deref());
     crate::popup::set_appearance(surface, appearance.as_deref());

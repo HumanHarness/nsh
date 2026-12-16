@@ -41,9 +41,9 @@ use crate::{
     autoscroll::{self, AutoScroll},
     rich_editor::{
         commands::base_keymap,
-        extensions::{HistoryOptions, Keymap, KeymapOptions, history, starter},
+        extensions::{HistoryOptions, Keymap, KeymapOptions, history, link, starter},
         formats::{DomSerializer, slice_to_text},
-        js::{RichClipboardContent, SliceJson, paste_hooks},
+        js::{RichClipboardContent, SliceJson, paste_hooks, take_key_answer},
         model::{Fragment, Mark, Node, SchemaSpec, Slice, utf16_len, utf16_slice},
         state::{
             Affinity, ClickEvent, Decoration, DecorationSet, EditorState, EditorStateConfig,
@@ -1960,11 +1960,14 @@ impl Rv {
     // Keys.
 
     /// A key: the selected node's view, the plugins' `handle_key_down`
-    /// (keymaps), the base keymap, the clipboard keys, then the view's
-    /// caret movement.
+    /// (keymaps), then what the view does with it ([`Self::key_default`]).
     pub(crate) fn key(&self, event: &KeyEvent) {
         if self.sink.borrow().composing {
             return;
+        }
+        // An answer no press of this view took is not this press's.
+        for plugin in self.session.state().plugins() {
+            take_key_answer(plugin);
         }
         self.sync_state();
         self.key_inner(event);
@@ -2014,11 +2017,63 @@ impl Rv {
                 return;
             }
         }
-        if editable {
-            if self.some_hook(&state, |p, d| p.handle_key_down(&state, event, d)) {
-                self.after_key(event);
+        if editable && self.some_hook(&state, |p, d| p.handle_key_down(&state, event, d)) {
+            self.after_key(event);
+            self.hand_back_later(event);
+            return;
+        }
+        self.key_default(event);
+    }
+
+    /// A key a JS plugin's `captureKeys` took: its handler answers in a JS
+    /// turn, and one that returns `false` hands the key back
+    /// (ProseMirror's `handleKeyDown` returning `false`), so the view does
+    /// with it what it does with a key no plugin takes. The press itself
+    /// never waits for JS: a document or selection changed by then (a
+    /// key typed after it) drops the hand-back, which would act on a
+    /// place the user has left.
+    fn hand_back_later(&self, event: &KeyEvent) {
+        let state = self.session.state();
+        let answers: Vec<_> = state.plugins().iter().filter_map(take_key_answer).collect();
+        if answers.is_empty() {
+            return;
+        }
+        let rv = self.clone();
+        let event = event.clone();
+        spawn(async move {
+            let mut handed_back = false;
+            for answer in answers {
+                match answer.await {
+                    Ok(serde_json::Value::Bool(false)) => handed_back = true,
+                    Ok(_) => {}
+                    Err(e) => log::warn!("RichEditor: captureKeys' handler threw: {e}"),
+                }
+            }
+            let now = rv.session.state();
+            if !handed_back
+                || !now.doc().ptr_eq(state.doc())
+                || !now.selection().eq(state.selection())
+                || !rv.focused.get()
+                || rv.sink.borrow().composing
+                || !rv.editable()
+            {
                 return;
             }
+            rv.sync_state();
+            rv.key_default(&event);
+            rv.sync_state();
+        });
+    }
+
+    /// What the view does with a key no node view or plugin handled: the
+    /// base keymap, the clipboard keys, deleting, Escape, then the caret
+    /// movement. A key a JS plugin captured and handed back comes here
+    /// ([`Self::hand_back_later`]).
+    fn key_default(&self, event: &KeyEvent) {
+        let state = self.session.state();
+        let editable = self.editable();
+        let plain = !(event.mod_key || event.ctrl || event.alt || event.meta || event.shift);
+        if editable {
             let mut trs = Vec::new();
             if self
                 .base_keymap
@@ -2237,26 +2292,8 @@ impl Rv {
                 .map(|p| (p, Affinity::Downstream, None)),
             Unit::LineEdge => {
                 let head = if sel.as_text().is_none() {
-                    let (edge, bias) = if m.extend {
-                        (head, -m.dir)
-                    } else if sel.is_all() {
-                        if m.dir < 0 {
-                            (sel.from(), 1)
-                        } else {
-                            (sel.to(), -1)
-                        }
-                    } else if m.dir < 0 {
-                        (sel.from(), -1)
-                    } else {
-                        (sel.to(), 1)
-                    };
-                    let Ok(pos) = doc.resolve(edge) else {
-                        return;
-                    };
-                    match Selection::find_from(&pos, bias, true)
-                        .or_else(|| Selection::find_from(&pos, -bias, true))
-                    {
-                        Some(text_sel) => text_sel.head(),
+                    match non_text_head(&doc, &sel, m) {
+                        Some(head) => head,
                         None => return,
                     }
                 } else {
@@ -2275,7 +2312,30 @@ impl Rv {
                 };
                 Some((s.head(), Affinity::Downstream, Some(s)))
             }
-            Unit::Line | Unit::Page => self.vertical(head, affinity, m),
+            Unit::Line | Unit::Page => {
+                let collapse = !m.extend && !sel.empty();
+                let head = if collapse {
+                    self.goal_x.set(None);
+                    if sel.as_text().is_none() {
+                        match non_text_head(&doc, &sel, m) {
+                            Some(head) => head,
+                            None => return,
+                        }
+                    } else if m.dir < 0 {
+                        sel.from()
+                    } else {
+                        sel.to()
+                    }
+                } else {
+                    head
+                };
+                let affinity = if head == sel.head() {
+                    affinity
+                } else {
+                    Affinity::Downstream
+                };
+                self.vertical(head, affinity, m, collapse)
+            }
         };
         let Some((pos, side, whole)) = target else {
             return;
@@ -2438,16 +2498,21 @@ impl Rv {
         }
     }
 
-    /// The position a line (or a page) up or down, at the goal x.
+    /// The position a line (or a page) up or down, at the goal x. When
+    /// `collapse` is set, staying on the current line collapses to `head`
+    /// instead of moving to the document's edge.
     #[allow(clippy::cast_precision_loss)]
     fn vertical(
         &self,
         head: usize,
         affinity: Affinity,
         m: Move,
+        collapse: bool,
     ) -> Option<(usize, Affinity, Option<Selection>)> {
         let geo = self.geo.borrow();
-        let caret = geo.caret_rect(head, affinity)?;
+        let Some(caret) = geo.caret_rect(head, affinity) else {
+            return collapse.then_some((head, affinity, None));
+        };
         let x = self.goal_x.get().unwrap_or(caret.origin.x);
         self.goal_x.set(Some(x));
         let distance = match m.unit {
@@ -2488,11 +2553,11 @@ impl Rv {
                 break;
             }
         }
-        let (pos, side) = match hit? {
+        let (pos, side) = match hit {
             // Nothing past the caret: the first or last line.
-            Hit::Text(..) if !moved => (head, affinity),
-            Hit::Text(pos, side) => (pos, side),
-            Hit::Node(pos) => {
+            Some(Hit::Text(..)) if !moved => (head, affinity),
+            Some(Hit::Text(pos, side)) => (pos, side),
+            Some(Hit::Node(pos)) => {
                 drop(geo);
                 let doc = self.session.state().doc().clone();
                 return Some((
@@ -2501,8 +2566,14 @@ impl Rv {
                     Some(NodeSelection::create(&doc, pos)),
                 ));
             }
+            None if collapse => return Some((head, affinity, None)),
+            None => return None,
         };
         if pos == head {
+            if collapse {
+                // Already on the first or last line: collapse to the edge.
+                return Some((head, affinity, None));
+            }
             // Past the first or last line: to the document's edge.
             let doc = self.session.state().doc().clone();
             let s = if m.dir < 0 {
@@ -2907,7 +2978,7 @@ impl Rv {
                 return;
             }
         }
-        if self.click_hooks(&state, pos, &click, clicks) {
+        if self.click_hooks(&state, pos, at, &click, clicks) {
             return;
         }
         self.note_pointer(at, page);
@@ -3093,6 +3164,7 @@ impl Rv {
         &self,
         state: &EditorState,
         pos: usize,
+        at: Point<Points>,
         click: &ClickEvent,
         clicks: u32,
     ) -> bool {
@@ -3120,6 +3192,10 @@ impl Rv {
             }
         }
         self.some_hook(state, |p, d| match clicks {
+            1 if link::is_click_plugin(p) => link::click_pos(state, pos, |from, to| {
+                self.geo.borrow().range_contains_point(from, to, at)
+            })
+            .is_some_and(|link_pos| p.handle_click(state, link_pos, click, d)),
             1 => p.handle_click(state, pos, click, d),
             2 => p.handle_double_click(state, pos, click, d),
             _ => p.handle_triple_click(state, pos, click, d),
@@ -4281,6 +4357,31 @@ impl Rv {
         self.scroll
             .scroll_to(Point::new(px(0.0), y.max(px(0.0))), false);
     }
+}
+
+/// The text position a non-text selection moves from toward `m.dir`.
+///
+/// A whole-document selection's edges lie outside the text, so it searches
+/// inward; other selections search outward from their travel edge. When
+/// extending, the starting point stays the head.
+fn non_text_head(doc: &Node, sel: &Selection, m: Move) -> Option<usize> {
+    let (edge, bias) = if m.extend {
+        (sel.head(), -m.dir)
+    } else if sel.is_all() {
+        if m.dir < 0 {
+            (sel.from(), 1)
+        } else {
+            (sel.to(), -1)
+        }
+    } else if m.dir < 0 {
+        (sel.from(), -1)
+    } else {
+        (sel.to(), 1)
+    };
+    let pos = doc.resolve(edge).ok()?;
+    Selection::find_from(&pos, bias, true)
+        .or_else(|| Selection::find_from(&pos, -bias, true))
+        .map(|text_sel| text_sel.head())
 }
 
 /// Where to scroll a view `height` tall, now at `top`, to show the span at

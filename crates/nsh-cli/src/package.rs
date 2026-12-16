@@ -41,7 +41,8 @@ pub(crate) enum PackageTarget {
     /// Flatpak manifest (and bundle, with `flatpak-builder`), with
     /// `--format deb` or `rpm` a Debian or RPM package.
     Linux,
-    /// macOS (AppKit): a signed `.app` (ad hoc without `--sign`).
+    /// macOS (AppKit): a signed `.app` and its update archive (an
+    /// unsigned `.app` without `--sign`; `--sign -` signs it ad hoc).
     Macos,
     /// Windows: a directory with the runner as `<name>.exe` (the app's
     /// icon embedded) and the bundle, and the same as a `.zip`.
@@ -220,7 +221,7 @@ pub(crate) struct AppConfig {
     pub(crate) version: Option<String>,
     /// Build number.
     pub(crate) build: Option<u32>,
-    /// App icon: a square PNG, ideally 1024×1024, relative to `nsh.json`;
+    /// App icon: a square PNG (ideally 1024×1024) or SVG, relative to `nsh.json`;
     /// one for every target or one per platform ([`AppIcon`]).
     pub(crate) icon: Option<AppIcon>,
     /// The lowest runtime that runs a signed package (`nsh publish`).
@@ -1169,7 +1170,7 @@ pub(crate) struct PackageOptions<'a> {
     pub(crate) development: bool,
 }
 
-/// `nsh.json` `"icon"`: one PNG for every target, or one per platform
+/// `nsh.json` `"icon"`: one PNG or SVG for every target, or one per platform
 /// (`{ "macos": "icon-mac.png", "windows": "icon-win.png" }`) since their
 /// conventions differ (macOS draws its artwork inset on a transparent
 /// canvas, Windows edge to edge). A platform left out gets no icon.
@@ -1188,7 +1189,7 @@ pub(crate) enum AppIcon {
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(from = "serde_json::Value")]
 pub(crate) enum PlatformIcon {
-    /// A PNG.
+    /// A PNG or SVG.
     Image(PathBuf),
     /// Android: the layers of an adaptive icon (`{ "foreground": ..,
     /// "background": .., "monochrome": .. }`).
@@ -1214,7 +1215,7 @@ impl From<serde_json::Value> for PlatformIcon {
                 }
             }
             _ => PlatformIcon::Invalid(
-                "expected the path of a PNG, or (Android) an adaptive icon's layers".into(),
+                "expected the path of a PNG or SVG, or (Android) an adaptive icon's layers".into(),
             ),
         }
     }
@@ -1248,7 +1249,7 @@ impl AppIcon {
 
 impl AppConfig {
     /// The app's icon for `target` (`nsh.json` `"icon"`, or `--icon`): a
-    /// PNG. Android's may be adaptive instead ([`AppConfig::android_icon`]).
+    /// PNG or SVG. Android's may be adaptive instead ([`AppConfig::android_icon`]).
     pub(crate) fn icon(&self, target: PackageTarget) -> Option<&Path> {
         match self.icon.as_ref()?.of(target)? {
             android::Icon::Image(icon) => Some(icon),
@@ -1256,7 +1257,50 @@ impl AppConfig {
         }
     }
 
-    /// The app's Android launcher icon: a PNG or an adaptive icon.
+    /// The app's icon for `target` as a file every packager and development
+    /// host reads: a PNG as it is, an SVG rasterized into `dir` (`.nsh`).
+    /// Every reader of `nsh.json` `"icon"` goes through this (or
+    /// [`AppConfig::svg_icon_png`]), so an SVG works wherever a PNG does.
+    pub(crate) fn icon_file(
+        &self,
+        target: PackageTarget,
+        dir: &Path,
+    ) -> anyhow::Result<Option<PathBuf>> {
+        Ok(match self.svg_icon_png(target, dir)? {
+            Some(png) => Some(png),
+            None => self.icon(target).map(Path::to_path_buf),
+        })
+    }
+
+    /// When `target`'s icon is an SVG: it drawn as a 1024-pixel PNG in
+    /// `dir`, under a name of its own for the platform (overwritten on each
+    /// call, so a stale file from an earlier run never gets in the way).
+    pub(crate) fn svg_icon_png(
+        &self,
+        target: PackageTarget,
+        dir: &Path,
+    ) -> anyhow::Result<Option<PathBuf>> {
+        let Some(source) = self.icon(target).filter(|path| {
+            path.extension()
+                .is_some_and(|extension| extension.eq_ignore_ascii_case("svg"))
+        }) else {
+            return Ok(None);
+        };
+        let image = render_package_svg(
+            &fs::read(source).with_context(|| format!("read {}", source.display()))?,
+        )
+        .with_context(|| format!("rasterize app icon {}", source.display()))?;
+        fs::create_dir_all(dir)?;
+        let path = dir.join(format!("icon-{}.png", format!("{target:?}").to_lowercase()));
+        let mut file =
+            fs::File::create(&path).with_context(|| format!("create {}", path.display()))?;
+        image
+            .write_to(&mut file, image::ImageFormat::Png)
+            .with_context(|| format!("write {}", path.display()))?;
+        Ok(Some(path))
+    }
+
+    /// The app's Android launcher icon: a PNG, SVG or adaptive icon.
     pub(crate) fn android_icon(&self) -> Option<android::Icon<'_>> {
         self.icon.as_ref()?.of(PackageTarget::Android)
     }
@@ -1266,10 +1310,14 @@ impl AppConfig {
     /// its icon. The host is an executable without an app bundle around it,
     /// so the Dock and the app switcher show the app's icon only when the
     /// host is given it.
-    pub(crate) fn macos_host_args(&self) -> Vec<OsString> {
+    /// An SVG icon is drawn as a PNG in `work` (`.nsh`); a broken one warns
+    /// and leaves the host's.
+    pub(crate) fn macos_host_args(&self, work: &Path) -> Vec<OsString> {
         let mut args: Vec<OsString> = self.macos.host_args().into_iter().map(Into::into).collect();
-        if let Some(icon) = self.icon(PackageTarget::Macos) {
-            args.extend(["--icon".into(), icon.into()]);
+        match self.icon_file(PackageTarget::Macos, work) {
+            Ok(Some(icon)) => args.extend(["--icon".into(), icon.into()]),
+            Ok(None) => {}
+            Err(err) => ui::warn(format!("the app's icon: {err:#}")),
         }
         args
     }
@@ -1455,7 +1503,7 @@ pub(crate) fn read_config(entry: &Path) -> anyhow::Result<AppConfig> {
                         }
                         PlatformIcon::Adaptive(_) => {
                             ignored.push(format!(
-                                "icon.{platform}: an adaptive icon is Android's only; give the path of a PNG"
+                                "icon.{platform}: an adaptive icon is Android's only; give the path of a PNG or SVG"
                             ));
                             return None;
                         }
@@ -1941,6 +1989,57 @@ fn trimmed_runner(entry: &Path, target: PackageTarget) -> bool {
     }
 }
 
+struct PackageIconPng(PathBuf);
+
+impl Drop for PackageIconPng {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
+    }
+}
+
+// Draw on the square canvas the packagers expect, without stretching the
+// artwork. The renderer returns premultiplied RGBA, but PNG stores straight
+// alpha; don't darken translucent edges when the platform reads it back.
+fn render_package_svg(bytes: &[u8]) -> anyhow::Result<image::RgbaImage> {
+    const SIDE: u32 = 1024;
+    let mut raster = nsh_core::svg::rasterize(bytes, SIDE)?;
+    for pixel in raster.pixels.as_chunks_mut::<4>().0 {
+        let alpha = u16::from(pixel[3]);
+        if alpha != 0 && alpha != 255 {
+            for channel in &mut pixel[..3] {
+                *channel = ((u16::from(*channel) * 255 + alpha / 2) / alpha).min(255) as u8;
+            }
+        }
+    }
+    let pixels = image::RgbaImage::from_raw(raster.width, raster.height, raster.pixels)
+        .context("read rasterized app icon pixels")?;
+    if raster.width == SIDE && raster.height == SIDE {
+        return Ok(pixels);
+    }
+    let mut canvas = image::RgbaImage::new(SIDE, SIDE);
+    image::imageops::replace(
+        &mut canvas,
+        &pixels,
+        i64::from((SIDE - raster.width) / 2),
+        i64::from((SIDE - raster.height) / 2),
+    );
+    Ok(canvas)
+}
+
+/// Normalizes only the selected target's regular SVG icon. Existing PNGs
+/// and Android adaptive layers still go to their original packagers.
+fn prepare_package_icon(
+    config: &mut AppConfig,
+    target: PackageTarget,
+    dir: &Path,
+) -> anyhow::Result<Option<PackageIconPng>> {
+    let Some(png) = config.svg_icon_png(target, dir)? else {
+        return Ok(None);
+    };
+    config.icon = Some(AppIcon::All(png.clone()));
+    Ok(Some(PackageIconPng(png)))
+}
+
 pub(crate) fn package(mut options: PackageOptions<'_>) -> anyhow::Result<()> {
     if options.asset_url.is_some() && options.target != PackageTarget::Web {
         bail!("--asset-url is where a web site's files are served from: package with --target web");
@@ -2066,6 +2165,11 @@ pub(crate) fn package(mut options: PackageOptions<'_>) -> anyhow::Result<()> {
     if options.format == crate::android::Format::Pkg {
         check_mac_app_store_app(&options)?;
     }
+    let _icon_png = prepare_package_icon(
+        &mut options.config,
+        options.target,
+        &config_dir(&entry).join(".nsh"),
+    )?;
     let config = &options.config;
     let (name, id) = release_name_and_id(&entry, config)?;
     let links = config.app_links();
@@ -2952,9 +3056,8 @@ fn android_sounds(config: &AppConfig, built: &crate::build::Built) -> Vec<(Strin
 /// `Contents/Resources/nsh/` (where the runner looks), `nsh/app.json` (the
 /// window's title and the app's appearance, which the window opens in),
 /// the icon as `AppIcon.icns`, and any `macos.extensions` in
-/// `Contents/PlugIns/`; signed ad hoc by default (Apple silicon runs no
-/// unsigned code) or with `--sign` (Hardened Runtime and secure timestamp),
-/// then verified with `codesign --verify --deep --strict`.
+/// `Contents/PlugIns/`. Signed only with `--sign` (`seal_macos_app`), as
+/// an iOS package is; the update archive is made of a signed app only.
 fn package_macos(
     options: &PackageOptions<'_>,
     config: &AppConfig,
@@ -3034,47 +3137,15 @@ fn package_macos(
     plist::Value::Dictionary(plist)
         .to_file_xml(contents.join("Info.plist"))
         .context("write Info.plist")?;
-    let identity = options.sign.unwrap_or("-");
     let store = options.format == crate::android::Format::Pkg;
     let (profile, entitlements) = macos_signing(options, config, id)?;
-    for key in entitlements.keys() {
-        if profile.is_none() && crate::apple::needs_profile(key) {
-            if identity == "-" {
-                ui::warn(format!(
-                    "macOS launches an app signed with `{key}` (nsh.json macos.entitlements) only under a provisioning profile that grants it: \
-                     sign {} again with your Developer ID and such a profile before running it",
-                    ui::path(&app)
-                ));
-            } else {
-                ui::warn(format!(
-                    "macOS launches {} signed with `{key}` (nsh.json macos.entitlements) only under a provisioning profile that grants it: \
-                     pass such a profile with --profile <file.provisionprofile>",
-                    ui::path(&app)
-                ));
-            }
-        }
-    }
-    // The app's signature seals its extensions': sign them inside-out first.
-    crate::app_extensions::sign_macos(&extensions, identity, options.out)?;
-    if let Some(profile) = &profile {
-        // Embedded before signing: the signature seals it.
-        fs::copy(&profile.path, contents.join("embedded.provisionprofile"))
-            .with_context(|| format!("copy {}", profile.path.display()))?;
-    }
-    if store {
-        // App Store Connect refuses a package with a file still marked as
-        // downloaded (ITMS-91109), as a profile or an asset from a browser
-        // is: copies keep their extended attributes.
-        clear_extended_attributes(&app)?;
-    }
-    let mut entitlements_path = None;
-    if !entitlements.is_empty() {
-        let path = options.out.join(format!("{executable}.entitlements"));
-        plist::Value::Dictionary(entitlements).to_file_xml(&path)?;
-        entitlements_path = Some(path);
-    }
-    codesign_macos(&app, identity, entitlements_path.as_deref())?;
-    codesign_verify(&app)?;
+    let signing = MacosSigning {
+        extensions: &extensions,
+        profile: profile.as_ref(),
+        entitlements,
+        store,
+    };
+    seal_macos_app(&app, options.sign, signing, options.out, executable)?;
     if store {
         let installer = options
             .installer_sign
@@ -3087,13 +3158,30 @@ fn package_macos(
     // Named after what the executable holds: with no `--arch`, the runner
     // as it was built or came.
     let archs = lipo_archs(&macos.join(executable))?;
-    crate::updater::archive_macos_app(
-        config,
-        name,
-        &app,
-        options.out,
-        &macos_update_platforms(&archs),
-    )?;
+    let platforms = macos_update_platforms(&archs);
+    // An update archive is what installed apps replace themselves with:
+    // one of an unsigned bundle would install an app macOS does not trust,
+    // so a pipeline that signs the app itself archives it after signing.
+    if options.sign.is_some() {
+        crate::updater::archive_macos_app(config, name, &app, options.out, &platforms)?;
+    } else if config.updater.is_some() && !platforms.is_empty() {
+        let archives: Vec<String> = platforms
+            .iter()
+            .map(|platform| {
+                crate::updater::platform_archive_name(
+                    name,
+                    crate::updater::version(config),
+                    platform,
+                    "tar.gz",
+                )
+            })
+            .collect();
+        ui::note(format!(
+            "no update archive of the unsigned {}: sign it, then archive it as {}",
+            ui::path(&app),
+            archives.join(" and ")
+        ));
+    }
     step.done(format!("packaged {}", ui::path(&app)));
     if options.run {
         let status = Command::new("open")
@@ -3106,6 +3194,94 @@ fn package_macos(
         ui::done(format!("launched {name}"));
     }
     Ok(())
+}
+
+/// What a macOS app bundle is signed with, besides the identity.
+struct MacosSigning<'a> {
+    /// The embedded extensions, signed inside-out before the app.
+    extensions: &'a [crate::app_extensions::Embedded],
+    /// The app's provisioning profile, embedded before signing.
+    profile: Option<&'a Profile>,
+    /// The app's entitlements (`macos_signing`).
+    entitlements: plist::Dictionary,
+    /// A Mac App Store package (`--format pkg`).
+    store: bool,
+}
+
+/// Signs the assembled macOS `app` with `identity` (`-` is ad hoc; a
+/// certificate adds Hardened Runtime and a secure timestamp), its
+/// extensions first, and verifies it with `codesign --verify --deep
+/// --strict`. With no identity (no `--sign`) the bundle stays unsigned, as
+/// an iOS package without `--sign` does, for a pipeline that signs it
+/// elsewhere; its entitlements are written next to it for that signing.
+fn seal_macos_app(
+    app: &Path,
+    identity: Option<&str>,
+    signing: MacosSigning<'_>,
+    out: &Path,
+    executable: &str,
+) -> anyhow::Result<()> {
+    let MacosSigning {
+        extensions,
+        profile,
+        entitlements,
+        store,
+    } = signing;
+    let mut entitlements_path = None;
+    let path = out.join(format!("{executable}.entitlements"));
+    if entitlements.is_empty() {
+        // Not one an earlier package left: the signing would apply it.
+        let _ = fs::remove_file(&path);
+    } else {
+        plist::Value::Dictionary(entitlements.clone()).to_file_xml(&path)?;
+        entitlements_path = Some(path);
+    }
+    let Some(identity) = identity else {
+        // The extensions' entitlements files, for that signing.
+        crate::app_extensions::sign_macos(extensions, None, out)?;
+        let with = match &entitlements_path {
+            Some(path) => format!(" with the entitlements {}", ui::path(path)),
+            None => String::new(),
+        };
+        ui::warn(format!(
+            "{} is unsigned: sign it{with} before distributing it, or pass --sign <identity> (`--sign -` signs it ad hoc)",
+            ui::path(app)
+        ));
+        return Ok(());
+    };
+    for key in entitlements.keys() {
+        if profile.is_none() && crate::apple::needs_profile(key) {
+            if identity == "-" {
+                ui::warn(format!(
+                    "macOS launches an app signed with `{key}` (nsh.json macos.entitlements) only under a provisioning profile that grants it: \
+                     sign {} again with your Developer ID and such a profile before running it",
+                    ui::path(app)
+                ));
+            } else {
+                ui::warn(format!(
+                    "macOS launches {} signed with `{key}` (nsh.json macos.entitlements) only under a provisioning profile that grants it: \
+                     pass such a profile with --profile <file.provisionprofile>",
+                    ui::path(app)
+                ));
+            }
+        }
+    }
+    // The app's signature seals its extensions': sign them inside-out first.
+    crate::app_extensions::sign_macos(extensions, Some(identity), out)?;
+    let contents = app.join("Contents");
+    if let Some(profile) = profile {
+        // Embedded before signing: the signature seals it.
+        fs::copy(&profile.path, contents.join("embedded.provisionprofile"))
+            .with_context(|| format!("copy {}", profile.path.display()))?;
+    }
+    if store {
+        // App Store Connect refuses a package with a file still marked as
+        // downloaded (ITMS-91109), as a profile or an asset from a browser
+        // is: copies keep their extended attributes.
+        clear_extended_attributes(app)?;
+    }
+    codesign_macos(app, identity, entitlements_path.as_deref())?;
+    codesign_verify(app)
 }
 
 /// The macOS app's provisioning profile (`--profile`), read and checked,
@@ -3740,7 +3916,7 @@ pub(crate) fn desktop_entry_string(value: &str) -> String {
 
 /// Build metadata for device packages, from the active Xcode installation.
 /// Keep tool discovery outside `info_plist` so its defaults stay testable on every OS.
-fn ios_toolchain_info() -> anyhow::Result<plist::Dictionary> {
+pub(crate) fn ios_toolchain_info() -> anyhow::Result<plist::Dictionary> {
     fn read(program: &str, args: &[&str]) -> anyhow::Result<String> {
         let output = Command::new(program)
             .args(args)
@@ -5290,6 +5466,86 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
+    /// A macOS package is signed only with `--sign`, as an iOS package is:
+    /// without it the bundle stays unsigned, its entitlements written next
+    /// to it for the signing that follows; `--sign -` signs it ad hoc and
+    /// verifies it.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_apps_are_signed_only_with_an_identity() {
+        let dir = std::env::temp_dir().join(format!("nsh-macos-seal-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let bundle = |name: &str| {
+            let app = dir.join(format!("{name}.app"));
+            let macos = app.join("Contents/MacOS");
+            fs::create_dir_all(&macos).unwrap();
+            let executable = macos.join(name);
+            fs::write(&executable, "#!/bin/sh\nexit 0\n").unwrap();
+            use std::os::unix::fs::PermissionsExt as _;
+            fs::set_permissions(&executable, fs::Permissions::from_mode(0o755)).unwrap();
+            let mut plist = plist::Dictionary::new();
+            plist.insert("CFBundleExecutable".into(), name.into());
+            plist.insert(
+                "CFBundleIdentifier".into(),
+                format!("dev.nsh.{name}").into(),
+            );
+            plist.insert("CFBundlePackageType".into(), "APPL".into());
+            plist::Value::Dictionary(plist)
+                .to_file_xml(app.join("Contents/Info.plist"))
+                .unwrap();
+            app
+        };
+        let signature = |app: &Path| {
+            let output = Command::new("codesign")
+                .arg("-dv")
+                .arg(app)
+                .output()
+                .unwrap();
+            (
+                output.status.success(),
+                String::from_utf8_lossy(&output.stderr).into_owned(),
+            )
+        };
+        let signing = |entitlements| MacosSigning {
+            extensions: &[],
+            profile: None,
+            entitlements,
+            store: false,
+        };
+
+        let unsigned = bundle("Unsigned");
+        let mut entitlements = plist::Dictionary::new();
+        entitlements.insert("com.apple.security.app-sandbox".into(), true.into());
+        seal_macos_app(&unsigned, None, signing(entitlements), &dir, "Unsigned").unwrap();
+        let (signed, info) = signature(&unsigned);
+        assert!(!signed, "{info}");
+        assert!(info.contains("not signed"), "{info}");
+        let written = plist::Value::from_file(dir.join("Unsigned.entitlements")).unwrap();
+        assert_eq!(
+            written
+                .as_dictionary()
+                .and_then(|e| e.get("com.apple.security.app-sandbox"))
+                .and_then(plist::Value::as_boolean),
+            Some(true)
+        );
+
+        let ad_hoc = bundle("AdHoc");
+        seal_macos_app(
+            &ad_hoc,
+            Some("-"),
+            signing(plist::Dictionary::new()),
+            &dir,
+            "AdHoc",
+        )
+        .unwrap();
+        let (signed, info) = signature(&ad_hoc);
+        assert!(signed, "{info}");
+        assert!(info.contains("Signature=adhoc"), "{info}");
+        assert!(!dir.join("AdHoc.entitlements").exists());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn codesign_macos_args_enables_hardened_runtime_for_certificates() {
         let app = Path::new("/tmp/Pulse.app");
@@ -5715,8 +5971,7 @@ mod tests {
         // links to `UrlScheme.on("open", ...)` only when app.json has them
         // (#5217).
         let config: AppConfig =
-            serde_json::from_str(r#"{ "schemes": ["nshrepro"], "singleInstance": true }"#)
-                .unwrap();
+            serde_json::from_str(r#"{ "schemes": ["nshrepro"], "singleInstance": true }"#).unwrap();
         let info = desktop_app_json(&config, "Repro", "com.example.repro", "1.0.0");
         assert_eq!(info["schemes"], serde_json::json!(["nshrepro"]));
         assert_eq!(info["singleInstance"], serde_json::json!(true));
@@ -6086,6 +6341,51 @@ mod tests {
     }
 
     #[test]
+    fn package_svg_icon_is_centered_and_written_as_straight_alpha_png() {
+        let dir = std::env::temp_dir().join(format!("nsh-svg-package-icon-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let entry = dir.join("App.tsx");
+        let source = dir.join("logo.SVG");
+        fs::write(&entry, "").unwrap();
+        fs::write(
+            &source,
+            br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 40 20">
+                <rect width="40" height="20" fill="red" opacity="0.5"/>
+            </svg>"#,
+        )
+        .unwrap();
+        fs::write(
+            dir.join("nsh.json"),
+            r#"{ "icon": { "web": "logo.SVG", "windows": "missing.svg", "linux": "icon.png" } }"#,
+        )
+        .unwrap();
+        let mut config = read_config(&entry).unwrap();
+        let scratch = dir.join(".nsh");
+        // Other targets' icons are neither decoded nor rewritten.
+        assert!(
+            prepare_package_icon(&mut config, PackageTarget::Linux, &scratch)
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(
+            config.icon(PackageTarget::Linux),
+            Some(dir.join("icon.png").as_path())
+        );
+        let generated = prepare_package_icon(&mut config, PackageTarget::Web, &scratch)
+            .unwrap()
+            .unwrap();
+        let png = config.icon(PackageTarget::Web).unwrap().to_owned();
+        let image = image::open(&png).unwrap().to_rgba8();
+        assert_eq!(image.dimensions(), (1024, 1024));
+        assert_eq!(image.get_pixel(512, 128).0, [0, 0, 0, 0]);
+        assert_eq!(image.get_pixel(512, 512).0, [255, 0, 0, 128]);
+        drop(generated);
+        assert!(!png.exists());
+        assert!(source.exists());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn nsh_json_icon_is_one_for_every_target_or_one_per_platform() {
         let dir = std::env::temp_dir().join(format!("nsh-icon-config-{}", std::process::id()));
         fs::create_dir_all(&dir).unwrap();
@@ -6213,7 +6513,9 @@ mod tests {
         let entry = dir.join("app.tsx");
         let args = |json: &str| {
             fs::write(dir.join("nsh.json"), json).unwrap();
-            read_config(&entry).unwrap().macos_host_args()
+            read_config(&entry)
+                .unwrap()
+                .macos_host_args(&dir.join(".nsh"))
         };
         let icon = |name: &str| OsString::from(dir.join(name));
         assert!(args("{}").is_empty());

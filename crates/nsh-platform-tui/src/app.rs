@@ -8,7 +8,7 @@ mod dev;
 use std::{
     io,
     path::PathBuf,
-    sync::Arc,
+    sync::{Arc, RwLock},
     time::{Duration, Instant},
 };
 
@@ -34,6 +34,32 @@ pub(crate) const OS: nsh_core::platform::Os = if cfg!(target_os = "macos") {
 } else {
     nsh_core::platform::Os::Linux
 };
+
+/// The app's native components ([`set_components`]). Process-wide, as on
+/// the desktop backends: only the host nsh generates for an app's crate
+/// sets it, so in an embedding app it stays `None` and each view holds only
+/// what was registered on it.
+static COMPONENTS: RwLock<Option<fn(&crate::Components)>> = RwLock::new(None);
+
+/// Sets what registers the app's own native components (`nsh.json`
+/// `"rust"`, `#[native_components(tui)]`): every [`AppView`] calls it when
+/// it is made, so the app's elements find them as an embedding app's. It
+/// runs before the code holding the view can register: a name registered
+/// on the view afterwards ([`AppView::register_component`]) replaces the
+/// crate's. The terminal host nsh generates for such an app calls this
+/// before it runs.
+pub fn set_components(register: fn(&crate::Components)) {
+    *COMPONENTS.write().unwrap_or_else(|e| e.into_inner()) = Some(register);
+}
+
+/// Registers the app's native components ([`set_components`]) on
+/// `components`.
+fn register_app_components(components: &crate::Components) {
+    let register = *COMPONENTS.read().unwrap_or_else(|e| e.into_inner());
+    if let Some(register) = register {
+        register(components);
+    }
+}
 
 /// Called from the engine thread to schedule a render on the embedding thread.
 pub type WakeCallback = Arc<dyn Fn() + Send + Sync>;
@@ -278,6 +304,7 @@ impl AppView {
         let output = crate::perf::SharedOutput::default();
         output.enabled.set(fps);
         let mut tree = Mounter::default();
+        register_app_components(&tree.components);
         tree.menus.ctrl_for_command = environment.ctrl_for_command;
         tree.images.configure(
             options.capabilities.graphics,
@@ -517,7 +544,9 @@ impl AppView {
         self.options.host.clone()
     }
 
-    /// Registers an embedding app's component for subsequent mounts.
+    /// Registers an embedding app's component for subsequent mounts,
+    /// replacing one of the same name (also the app's crate's,
+    /// [`set_components`]).
     pub fn register_component(
         &mut self,
         name: impl Into<String>,
@@ -527,7 +556,7 @@ impl AppView {
         if nsh_core::platform::is_reserved_component(&name) {
             return Err("component names under nsh/ are reserved".into());
         }
-        self.tree.components.insert(name, factory);
+        self.tree.components.register(&name, factory);
         Ok(())
     }
 
@@ -770,7 +799,8 @@ impl AppView {
                     tree: &self.tree,
                 };
                 if self.selection.handle(mouse, scene, self.pointer.clicks()) {
-                    self.pointer.cancel(&mut self.tree, Some(&engine.control()));
+                    self.pointer
+                        .cancel_primary(&mut self.tree, Some(&engine.control()));
                     self.keyboard.focus(None, &mut self.tree, &engine.control());
                     self.surface.wake.notify();
                     return Handled::Yes;
@@ -787,6 +817,7 @@ impl AppView {
                     control: &engine.control(),
                 };
                 self.pointer.mouse_up(mouse, &cx);
+                self.pointer.aux_click(mouse, &cx);
                 let handled = if matches!(
                     mouse.kind,
                     crate::MouseKind::Down(crate::MouseButton::Right)
@@ -795,7 +826,7 @@ impl AppView {
                 } else if matches!(mouse.kind, crate::MouseKind::Wheel { .. }) {
                     let handled = self.keyboard.wheel(mouse, &mut cx);
                     if handled == Handled::Yes {
-                        self.pointer.cancel(cx.tree, Some(cx.control));
+                        self.pointer.cancel_primary(cx.tree, Some(cx.control));
                     }
                     handled
                 } else {
