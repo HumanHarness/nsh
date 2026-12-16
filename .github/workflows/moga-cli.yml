@@ -1,0 +1,73 @@
+# The fork's own: the nsh CLI MOGA builds its Studio with, released prebuilt for Linux x86_64 at each commit of main
+# (or a revision given by hand), so a fresh cloud session or CI job downloads it instead of building it for 20 minutes.
+# MOGA's scripts/setup-nsh.ts fetches `cli-<sha>`'s asset into the checkout's target/release, where a source build
+# would put it, and builds from source when there is none.
+name: MOGA CLI
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      rev:
+        description: "Full commit to build (default: the branch's head)"
+        required: false
+
+permissions:
+  contents: write
+
+concurrency:
+  group: moga-cli-${{ inputs.rev || github.sha }}
+
+env:
+  # The toolchain file's iOS and Android targets are only the release's.
+  RUSTUP_TOOLCHAIN: stable
+
+jobs:
+  linux-x86_64:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ inputs.rev || github.sha }}
+
+      - name: Resolve the revision
+        id: rev
+        run: echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+
+      - name: Skip a revision already released
+        id: have
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if gh release view "cli-${{ steps.rev.outputs.sha }}" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "done=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Install build dependencies
+        if: steps.have.outputs.done != 'true'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang pkg-config libssl-dev libzstd-dev
+
+      - name: Setup Rust
+        if: steps.have.outputs.done != 'true'
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Build
+        if: steps.have.outputs.done != 'true'
+        run: cargo build --release --locked -p nsh-cli
+
+      - name: Release
+        if: steps.have.outputs.done != 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SHA: ${{ steps.rev.outputs.sha }}
+        run: |
+          asset=nsh-x86_64-unknown-linux-gnu.tar.gz
+          tar -czf "$asset" -C target/release nsh
+          sha256sum "$asset" > "$asset.sha256"
+          ./target/release/nsh --version
+          gh release create "cli-$SHA" "$asset" "$asset.sha256" --repo "$GITHUB_REPOSITORY" --target "$SHA" \
+            --prerelease --title "MOGA CLI ${SHA:0:9}" --notes "nsh-cli built from $SHA for MOGA (Linux x86_64)."
