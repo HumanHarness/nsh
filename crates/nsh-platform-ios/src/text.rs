@@ -32,8 +32,7 @@ use objc2_core_text::{
     kCTFontFeatureSettingsAttribute, kCTFontOpenTypeFeatureTag, kCTFontOpenTypeFeatureValue,
     kCTFontTraitsAttribute, kCTFontWeightTrait, kCTForegroundColorAttributeName,
     kCTKernAttributeName, kCTLanguageAttributeName, kCTParagraphStyleAttributeName,
-    kCTRunDelegateAttributeName, kCTRunDelegateCurrentVersion, kCTUnderlineColorAttributeName,
-    kCTUnderlineStyleAttributeName,
+    kCTRunDelegateAttributeName, kCTRunDelegateCurrentVersion,
 };
 use objc2_ui_kit::{
     UIFont, UIFontWeight, UIFontWeightBlack, UIFontWeightBold, UIFontWeightHeavy,
@@ -575,6 +574,24 @@ pub(crate) fn line_of(lines: &[LineBox], at: usize, affinity: Affinity) -> Optio
 }
 
 impl CoreTextLayout {
+    /// How far right of the box's left edge its lines reach with the
+    /// whitespace they end in: the box measures them without it
+    /// ([`Prepared::frame_size`]), so a line that wrapped at a space
+    /// hangs that space past the box.
+    pub(crate) fn hanging_reach(&self) -> CGFloat {
+        self.lines.iter().fold(0.0, |reach: CGFloat, line| {
+            // SAFETY: the line's own typographic bounds, no out pointers.
+            let width = unsafe {
+                line.line.typographic_bounds(
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                )
+            };
+            reach.max(line.origin.x + width)
+        })
+    }
+
     /// The lines in content coordinates.
     pub(crate) fn boxes(&self) -> Vec<LineBox<'_>> {
         self.lines
@@ -721,8 +738,13 @@ pub(crate) struct CoreTextLayout {
     pub(crate) height: CGFloat,
     /// Fixed paragraph `lineHeight` (`0.0`: none).
     line_height: CGFloat,
-    /// Some run carries a strikethrough.
+    /// Some run carries a strikethrough or an underline.
     pub(crate) strikethrough: bool,
+    /// How far below the box's top its underlines reach (0: none): moved
+    /// below the descenders (`TextDecoration::underline_top`), the last
+    /// line's go under a box sized to its text, and its view draws them
+    /// there ([`crate::text_view::TextView`]'s overflow layer).
+    pub(crate) underline_bottom: CGFloat,
     /// Top left of each attachment's placeholder (y down), if shown.
     attachments: Vec<Option<(f32, f32)>>,
 }
@@ -1002,21 +1024,10 @@ impl CoreTextEngine {
                 let array = CFArray::from_retained_objects(&numbers);
                 set(range, decoration_key(), array.as_ref());
             }
-            if style.decoration.underline && custom {
+            // Every underline is drawn by `draw_decorations`: CoreText's
+            // own breaks around descenders, NSH's goes below them.
+            if style.decoration.underline {
                 set(range, underline_key(), decoration.as_ref());
-            } else if style.decoration.underline {
-                // kCTUnderlineStyleSingle.
-                let single = CFNumber::new_i32(1);
-                set(
-                    range,
-                    unsafe { kCTUnderlineStyleAttributeName },
-                    single.as_ref(),
-                );
-                set(
-                    range,
-                    unsafe { kCTUnderlineColorAttributeName },
-                    decoration.as_ref(),
-                );
             }
             if style.decoration.line_through {
                 set(range, strikethrough_key(), decoration.as_ref());
@@ -1865,8 +1876,23 @@ impl TextEngine for CoreTextEngine {
         } else {
             attachment_points(&lines, &prepared.attachments, height)
         };
+        let strikethrough = has_strikethrough(prepared);
+        // How far down from the box's top its underlines reach.
+        let underline_bottom = if strikethrough {
+            lines.iter().fold(0.0, |most: CGFloat, line| {
+                let reach = nsh_platform_apple::core_text::line_underline_reach(&line.line);
+                if reach > 0.0 {
+                    most.max(height - line.origin.y + reach)
+                } else {
+                    most
+                }
+            })
+        } else {
+            0.0
+        };
         TextLayout(std::sync::Arc::new(CoreTextLayout {
-            strikethrough: has_strikethrough(prepared),
+            strikethrough,
+            underline_bottom,
             lines,
             height,
             line_height: prepared.line_height,
@@ -3092,5 +3118,49 @@ mod frame_measure {
              {before:?}; the measuring frame reused {after:?}",
             prepared.len()
         );
+    }
+}
+
+#[cfg(test)]
+mod hanging {
+
+    use super::*;
+
+    /// DiffView's first part of a soft-wrapped line (#6110): measured
+    /// without its trailing space, the line reaches past the box, which
+    /// the text view's overflow layer takes in while it is highlighted.
+    #[test]
+    fn a_line_that_wrapped_at_a_space_hangs_it_past_its_box() {
+        let engine = CoreTextEngine::default();
+        let mut text = AttributedText::default();
+        text.push(
+            "time zone ",
+            ResolvedTextStyle {
+                font_size: Points(13.0),
+                ..Default::default()
+            },
+        );
+        let prepared = engine.prepare(&text);
+        let size = engine.measure(&prepared, None);
+        let layout = engine.layout(&prepared, size);
+        let laid = layout.downcast::<CoreTextLayout>().unwrap();
+        assert_eq!(laid.lines.len(), 1);
+        let reach = laid.hanging_reach();
+        assert!(reach > size.width.0 as CGFloat + 2.0, "{reach} in {size:?}");
+
+        // Without trailing whitespace, it reaches the box's edge only.
+        let mut text = AttributedText::default();
+        text.push(
+            "time zone",
+            ResolvedTextStyle {
+                font_size: Points(13.0),
+                ..Default::default()
+            },
+        );
+        let prepared = engine.prepare(&text);
+        let size = engine.measure(&prepared, None);
+        let layout = engine.layout(&prepared, size);
+        let laid = layout.downcast::<CoreTextLayout>().unwrap();
+        assert!(laid.hanging_reach() <= size.width.0 as CGFloat + 0.5);
     }
 }

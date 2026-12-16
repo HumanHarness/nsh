@@ -602,7 +602,7 @@ test("a canvas redrawn for long reuses its value slots once their generations ar
   // A slot rests at most once between two accountings, so the generations
   // each moved, modulo 4,096, count the slot's uses.
   let used = 0, t = 0;
-  for (let round = 0; round < 40; round++) {
+  for (let round = 0; round < 50; round++) {
     const before = generations();
     for (let frame = 0; frame < 60; frame++) tick.set(++t);
     used += generations().reduce((sum,generation,i)=>sum+((generation-(before[i]??0))&4095),0);
@@ -826,6 +826,62 @@ test("virtualized lists make no new cell for a row past the end after data shrin
   data.set(all);
   lists.bind(id, [[2, 4]]);
   assert.deepEqual(rows.map(row => row.id), ["r0", "r1", "r4"]);
+});
+
+test("a keyed row a filter leaves at another index lives in one cell", () => {
+  const values = { nodeIds: new WeakMap(), signals: new Set(), memos: new Set() };
+  const removed = [], cells = [];
+  const invoke = (op, args) => { if (op === 306) removed.push(args[1]); };
+  let nextId = 2;
+  const dom = {
+    rt: {
+      element(kind) {
+        const node = { kind };
+        values.nodeIds.set(node, nextId);
+        nextId += 2;
+        if (kind === "cell") cells.push(node);
+        return node;
+      },
+      prop() {}, append() {}, insert() {},
+    },
+    listen() {},
+  };
+  const reactive = {
+    getOwner: () => null,
+    cleanup() {},
+    untracked: f => f(),
+    batch: f => f(),
+    runWithOwner: (owner, f) => f(),
+    root: f => f(() => {}),
+    signal(value) {
+      const get = () => value;
+      get.set = next => { value = next; };
+      return get;
+    },
+    computed(fn) {
+      let last;
+      return () => { last = fn(last); return last; };
+    },
+    renderEffect(fn) { fn(); },
+  };
+  const lists = createLists(invoke, values, reactive, dom, () => true, () => {});
+  const all = Array.from({ length: 7 }, (_, i) => ({ id: `r${i}` }));
+  const data = reactive.signal(all), items = [];
+  const node = lists.render({
+    get each() { return data(); },
+    keyExtractor: item => item.id,
+    children(item) { items.push(item); return null; },
+  });
+  const id = values.nodeIds.get(node);
+  lists.bind(id, all.map((_, i) => [i, i]));
+  assert.deepEqual(items.map(item => item().id), all.map(row => row.id));
+
+  data.set([all[3]]);
+  // The cell at index 0 shows the row; the one it left lets its content go.
+  assert.equal(items[0]().id, "r3");
+  assert.deepEqual(removed, [cells[3]]);
+  const live = items.filter((_, slot) => !removed.includes(cells[slot]));
+  assert.equal(live.filter(item => item().id === "r3").length, 1);
 });
 
 test("list cells keep their items when items are inserted before them", { skip: !path }, async () => {
@@ -2125,4 +2181,90 @@ test("keyed rows skip unchanged index writes and structure-preserving churn whil
     assert.equal(seenLabels.get("a"), "A3");
     dispose();
   } finally { close(); }
+});
+
+test("direct signal reads and writes avoid per-field handle unpacking across the value bridge", { skip: !path }, async () => {
+  const f = await fixture();
+  try {
+    const flag = f.api.signal(false);
+    const count = f.api.signal(1);
+
+    f.resetValueCalls();
+    assert.equal(flag(), false);
+    assert.equal(f.valueCalls, 0);
+
+    f.resetValueCalls();
+    assert.equal(flag.set(true), true);
+    assert.equal(f.valueCalls, 0);
+    assert.equal(flag(), true);
+
+    f.resetValueCalls();
+    assert.equal(count(), 1);
+    assert.ok(f.valueCalls <= 1, `expected <= 1 value bridge call for read, got ${f.valueCalls}`);
+
+    f.resetValueCalls();
+    assert.equal(count.set(2), 2);
+    assert.ok(f.valueCalls <= 2, `expected <= 2 value bridge calls for write, got ${f.valueCalls}`);
+    assert.equal(count(), 2);
+  } finally { f.close(); }
+});
+
+test("linked signals follow their source until set, as in nsh-js", { skip: !path }, async () => {
+  const { api, close } = await fixture();
+  const seen = [];
+  let dispose, options, selected;
+  api.root(stop => {
+    dispose = stop;
+    options = api.signal(["a", "b"]);
+    selected = api.linkedSignal(() => options()[0]);
+    api.effect(() => seen.push(selected()));
+  });
+  assert.deepEqual(seen, ["a"]);
+  selected.set("b"); assert.equal(selected(), "b");
+  selected.update(v => v + "!"); assert.equal(selected(), "b!");
+  // The source changes: the derived value again, even when equal to before.
+  options.set(["a", "c"]); assert.equal(selected(), "a");
+  selected.set("c"); options.set(["c"]); assert.equal(selected(), "c");
+  assert.deepEqual(seen, ["a", "b", "b!", "a", "c"]);
+  dispose(); close();
+});
+
+test("loading boundaries show their fallback until first loads end and async computeds track their reads", { skip: !path }, async () => {
+  const { api, invoke, close } = await fixture();
+  const { createResource } = await import("./resource.js");
+  const resource = createResource(invoke, api, () => true, () => {});
+  const read = v => typeof v === "function" ? read(v()) : v;
+  const loads = [], aborted = [];
+  let output, dispose, id, user;
+  api.root(stop => {
+    dispose = stop;
+    id = api.signal(1);
+    output = api.Loading({
+      fallback: () => "loading",
+      get children() {
+        user = resource.tracked(async info => {
+          const n = id();
+          info.signal.addEventListener("abort", () => aborted.push(n));
+          return await new Promise(resolve => loads.push(resolve));
+        });
+        // A resource with an initial value does not hold the boundary.
+        resource(() => new Promise(() => {}), { initialValue: 0 });
+        return () => `${user.state()} ${user() ?? "-"}`;
+      },
+    });
+  });
+  assert.equal(read(output), "loading");
+  assert.equal(loads.length, 1);
+  // A new read value supersedes the running load.
+  id.set(2);
+  assert.deepEqual(aborted, [1]);
+  assert.equal(loads.length, 2);
+  loads[0]("one"); await new Promise(resolve => setImmediate(resolve));
+  assert.equal(read(output), "loading");
+  loads[1]("two"); await new Promise(resolve => setImmediate(resolve));
+  assert.equal(read(output), "ready two");
+  // Loading again keeps the content, not the fallback.
+  user.refetch();
+  assert.equal(read(output), "refreshing two");
+  dispose(); close();
 });

@@ -12,7 +12,8 @@
 //!   decorations; showing the title bar again removes it. The buttons are
 //!   `gtk::WindowControls` over the app (in the `AppView`'s overlay), one
 //!   per end, which follow the desktop's decoration layout
-//!   (`gtk-decoration-layout`). Their measured widths and the header's
+//!   (`gtk-decoration-layout`), keeping only window action buttons
+//!   (`minimize`, `maximize`, `close`). Their measured widths and the header's
 //!   height are the environment's `title_bar`. GTK unrealizes and maps the
 //!   window again when it gains or loses a title bar of its own: everything
 //!   here is idempotent and applied again when the root is realized.
@@ -47,8 +48,8 @@ use gtk4::{self as gtk, gdk, gio, glib, prelude::*};
 use nsh_core::{
     EventKind, EventPayload, ImageSource, PayloadValue, ROOT_ID,
     desktop::{
-        CloseReason, DesktopCommand, Key, MenuItem, MenuRole, Shortcut, TitleBarOptions,
-        TitleBarStyle,
+        CloseReason, DesktopCommand, Key, MenuItem, MenuRole, Shortcut, TitleBarControls,
+        TitleBarOptions, TitleBarStyle,
     },
     geometry::{Edges, Points},
 };
@@ -67,6 +68,9 @@ const MARGIN: i32 = 6;
 #[derive(Default)]
 pub(crate) struct Chrome {
     style: Cell<TitleBarStyle>,
+    /// Who draws the window buttons over a hidden title bar (`App`: none
+    /// are added).
+    controls_by: Cell<TitleBarControls>,
     /// The app's title bar's height (its `titleBar` attribute's).
     height: Cell<Option<f32>>,
     /// The `AppView`'s overlay (the window buttons go in it) and the box
@@ -79,6 +83,8 @@ pub(crate) struct Chrome {
     empty: RefCell<Option<gtk::Widget>>,
     /// The window buttons at the start and the end, while hidden.
     controls: RefCell<Option<(gtk::WindowControls, gtk::WindowControls)>>,
+    /// Follows `gtk-decoration-layout` while the title bar is hidden.
+    decoration_watch: RefCell<Option<crate::window::DecorationLayoutWatch>>,
     /// The application menu.
     menu: RefCell<Option<Arc<[MenuItem]>>>,
     /// The app's context menu shown, and its items (`nsh test --target
@@ -142,6 +148,12 @@ pub(crate) fn window(surface: &Surface) -> Option<gtk::Window> {
 
 fn hidden(surface: &Surface) -> bool {
     surface.chrome.style.get() == TitleBarStyle::Hidden
+}
+
+/// GTK's window buttons go over the hidden title bar: not when the app
+/// draws its own (`controls: "app"`).
+fn system_controls(surface: &Surface) -> bool {
+    hidden(surface) && surface.chrome.controls_by.get() == TitleBarControls::System
 }
 
 /// Applies the title bar and the menu to the window (again: the window
@@ -227,6 +239,8 @@ pub(crate) fn command(surface: &Rc<Surface>, command: &DesktopCommand) {
         DesktopCommand::OpenWindow(_) => {}
         // GTK's menu bar always shows.
         DesktopCommand::SetMenuBar(_) => {}
+        // The Dock menu is macOS's.
+        DesktopCommand::SetDockMenu(_) => {}
         // This backend retains its existing GTK and role-label behavior.
         DesktopCommand::SetMenuLabels(_) => {}
         DesktopCommand::SetTray(tray) => crate::tray::set(surface, tray.as_ref()),
@@ -252,10 +266,12 @@ pub(crate) fn set_title_bar(surface: &Rc<Surface>, options: &TitleBarOptions) {
     let style = options.style;
     let height = options.height.map(|h| h.0);
     let resized = c.height.replace(height) != height;
-    if resized && c.style.get() == style {
+    let restyled = c.style.replace(style) != style;
+    let controls_changed = c.controls_by.replace(options.controls) != options.controls;
+    if resized && !restyled && !controls_changed {
         update_area(surface);
     }
-    if c.style.replace(style) != style
+    if (restyled || controls_changed)
         && let Some(window) = window(surface)
     {
         apply_title_bar(surface, &window);
@@ -282,19 +298,57 @@ pub(crate) fn close(surface: &Surface) {
 
 // --- The hidden title bar ---------------------------------------------------------------
 
+fn hidden_layout(window: &gtk::Window) -> String {
+    let settings = gtk::Settings::for_display(&WidgetExt::display(window));
+    let system = crate::window::system_layout_from(&settings);
+    crate::window::hidden_decoration_layout(&system, true, true, true)
+}
+
+/// Re-applies the filtered `gtk-decoration-layout` to the hidden title bar's
+/// window controls and refreshes the reported area.
+fn sync_decoration_layout(surface: &Rc<Surface>) {
+    let Some(window) = window(surface) else {
+        return;
+    };
+    let controls = surface.chrome.controls.borrow().clone();
+    let Some((start, end)) = controls else {
+        return;
+    };
+    let layout = hidden_layout(&window);
+    start.set_decoration_layout(Some(&layout));
+    end.set_decoration_layout(Some(&layout));
+    update_area(surface);
+    // Measured once styled: the buttons' sizes come from the theme.
+    let weak: Weak<Surface> = Rc::downgrade(surface);
+    glib::idle_add_local_once(move || {
+        if let Some(surface) = weak.upgrade() {
+            update_area(&surface);
+        }
+    });
+}
+
 fn apply_title_bar(surface: &Rc<Surface>, window: &gtk::Window) {
     let c = &surface.chrome;
     let overlay = c.overlay.borrow().as_ref().and_then(|w| w.upgrade());
     if hidden(surface) {
         hide_header(surface, window);
-        let missing = c.controls.borrow().is_none();
-        if missing && let Some(overlay) = &overlay {
+    } else {
+        show_header(surface, window);
+    }
+    if system_controls(surface) {
+        let layout = hidden_layout(window);
+        let existing = c.controls.borrow().clone();
+        if let Some((start, end)) = existing {
+            start.set_decoration_layout(Some(&layout));
+            end.set_decoration_layout(Some(&layout));
+        } else if let Some(overlay) = &overlay {
             let make = |pack: gtk::PackType, align: gtk::Align| {
                 let controls = gtk::WindowControls::new(pack);
                 controls.set_halign(align);
                 controls.set_valign(gtk::Align::Start);
                 controls.set_margin_start(MARGIN);
                 controls.set_margin_end(MARGIN);
+                controls.set_decoration_layout(Some(&layout));
                 crate::window::controls_scheme(&controls, crate::window::main_dark(surface));
                 overlay.add_overlay(&controls);
                 // The decoration layout changed (or first known).
@@ -310,8 +364,25 @@ fn apply_title_bar(surface: &Rc<Surface>, window: &gtk::Window) {
             let end = make(gtk::PackType::End, gtk::Align::End);
             *c.controls.borrow_mut() = Some((start, end));
         }
+        let settings = gtk::Settings::for_display(&WidgetExt::display(window));
+        let keep = c
+            .decoration_watch
+            .borrow()
+            .as_ref()
+            .is_some_and(|w| w.is_for(&settings));
+        if !keep {
+            let weak = Rc::downgrade(surface);
+            let watch = crate::window::DecorationLayoutWatch::connect(&settings, move |_| {
+                if let Some(surface) = weak.upgrade() {
+                    sync_decoration_layout(&surface);
+                }
+            });
+            let old = c.decoration_watch.borrow_mut().replace(watch);
+            drop(old);
+        }
     } else {
-        show_header(surface, window);
+        let old = c.decoration_watch.borrow_mut().take();
+        drop(old);
         let taken = c.controls.borrow_mut().take();
         if let Some((start, end)) = taken
             && let Some(overlay) = &overlay
@@ -444,6 +515,12 @@ fn update_area(surface: &Surface) {
                 }
             }
         }
+        // The app draws its own buttons: the bar keeps its height, no
+        // buttons take its ends.
+        None if hidden(surface) && !fullscreen => Edges {
+            top: Points(surface.chrome.height.get().unwrap_or(HEADER_HEIGHT)),
+            ..Edges::default()
+        },
         None => Edges::default(),
     };
     let mut env = surface.environment.get();
@@ -584,6 +661,7 @@ pub(crate) fn accelerator(shortcut: &Shortcut) -> Option<String> {
         Key::PageUp => "Page_Up".into(),
         Key::PageDown => "Page_Down".into(),
         Key::F(n) => format!("F{n}"),
+        Key::PrintScreen => "Print".into(),
     };
     out.push_str(&key);
     Some(out)
@@ -1181,6 +1259,144 @@ mod tests {
                     "Shift+F5"
                 ]
             );
+        });
+    }
+
+    struct RestoreDecorationLayout {
+        settings: gtk::Settings,
+        previous: Option<glib::GString>,
+    }
+
+    impl RestoreDecorationLayout {
+        fn set(layout: &str) -> Self {
+            let settings = gtk::Settings::default().expect("GTK settings");
+            let previous = settings.gtk_decoration_layout();
+            settings.set_gtk_decoration_layout(Some(layout));
+            Self { settings, previous }
+        }
+    }
+
+    impl Drop for RestoreDecorationLayout {
+        fn drop(&mut self) {
+            self.settings
+                .set_gtk_decoration_layout(self.previous.as_deref());
+        }
+    }
+
+    #[test]
+    fn hidden_title_bar_controls_omit_icon_and_follow_layout_changes() {
+        gtk_test::run(|| {
+            let restore = RestoreDecorationLayout::set("icon:minimize,maximize,close");
+            let surface = gtk_test::surface();
+            let overlay = gtk::Overlay::new();
+            overlay.set_child(Some(&surface.root));
+            let slot = gtk::Box::new(gtk::Orientation::Vertical, 0);
+            let outer = gtk::Box::new(gtk::Orientation::Vertical, 0);
+            outer.append(&slot);
+            outer.append(&overlay);
+            attach(&surface, &overlay, &slot);
+
+            let window = gtk::Window::new();
+            window.set_default_size(320, 200);
+            window.set_icon_name(Some("application-x-executable"));
+            window.set_child(Some(&outer));
+            window.present();
+            assert!(wait_until(|| surface.root.is_mapped()));
+
+            let mut hidden = TitleBarOptions::default();
+            hidden.style = TitleBarStyle::Hidden;
+            hidden.height = Some(Points(51.0));
+            set_title_bar(&surface, &hidden);
+            assert!(wait_until(|| {
+                surface.environment.get().title_bar.right > Points(0.0)
+            }));
+
+            let (start, end) = window_controls(&surface).expect("hidden title bar controls");
+            assert_eq!(
+                start.decoration_layout().as_deref(),
+                Some(":minimize,maximize,close")
+            );
+            assert!(start.is_empty(), "start controls must omit the app icon");
+            assert!(!end.is_empty());
+            let initial = surface.environment.get().title_bar;
+            assert_eq!(initial.left, Points(0.0));
+            assert!(initial.right > Points(0.0));
+
+            restore
+                .settings
+                .set_gtk_decoration_layout(Some("close,minimize,maximize:menu"));
+            assert!(wait_until(|| {
+                let area = surface.environment.get().title_bar;
+                area.left > Points(0.0) && area.right == Points(0.0)
+            }));
+            assert_eq!(
+                start.decoration_layout().as_deref(),
+                Some("close,minimize,maximize:")
+            );
+            assert!(!start.is_empty());
+            assert!(end.is_empty());
+
+            set_title_bar(&surface, &TitleBarOptions::default());
+            assert!(window_controls(&surface).is_none());
+            assert!(surface.chrome.decoration_watch.borrow().is_none());
+            assert_eq!(surface.environment.get().title_bar, Edges::default());
+
+            window.destroy();
+            drop(restore);
+        });
+    }
+
+    #[test]
+    fn app_drawn_controls_add_no_gtk_buttons_and_keep_the_bar_height() {
+        gtk_test::run(|| {
+            let restore = RestoreDecorationLayout::set(":minimize,maximize,close");
+            let surface = gtk_test::surface();
+            let overlay = gtk::Overlay::new();
+            overlay.set_child(Some(&surface.root));
+            let slot = gtk::Box::new(gtk::Orientation::Vertical, 0);
+            let outer = gtk::Box::new(gtk::Orientation::Vertical, 0);
+            outer.append(&slot);
+            outer.append(&overlay);
+            attach(&surface, &overlay, &slot);
+
+            let window = gtk::Window::new();
+            window.set_default_size(320, 200);
+            window.set_child(Some(&outer));
+            window.present();
+            assert!(wait_until(|| surface.root.is_mapped()));
+
+            let mut app = TitleBarOptions::default();
+            app.style = TitleBarStyle::Hidden;
+            app.height = Some(Points(51.0));
+            app.controls = TitleBarControls::App;
+            set_title_bar(&surface, &app);
+            let bar = Edges {
+                top: Points(51.0),
+                ..Edges::default()
+            };
+            assert!(wait_until(|| surface.environment.get().title_bar == bar));
+            assert!(window_controls(&surface).is_none());
+            assert!(surface.chrome.decoration_watch.borrow().is_none());
+            // The header is hidden, not removed: GTK keeps drawing the
+            // client-side frame (shadow, rounded corners, resize edges).
+            let header = header(&window).expect("a header kept for client-side decorations");
+            assert!(!header.is_visible());
+            assert!(window.is_decorated());
+
+            // Back to the system's buttons, then to the app's again.
+            let mut system = app;
+            system.controls = TitleBarControls::System;
+            set_title_bar(&surface, &system);
+            assert!(wait_until(|| {
+                surface.environment.get().title_bar.right > Points(0.0)
+            }));
+            assert!(window_controls(&surface).is_some());
+            set_title_bar(&surface, &app);
+            assert!(wait_until(|| surface.environment.get().title_bar == bar));
+            assert!(window_controls(&surface).is_none());
+
+            window.destroy();
+            drop(restore);
         });
     }
 }

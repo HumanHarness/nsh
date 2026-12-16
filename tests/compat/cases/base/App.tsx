@@ -75,8 +75,10 @@ import BaseCalendarParts from "./base-calendar-parts";
 import BasePlotPaint from "./base-plot-paint";
 import BaseDataTableProps from "./base-data-table-props";
 import BaseDataTableRows from "./base-data-table-rows";
+import BaseTerminalOptions from "./base-terminal-options";
 import BaseTerminalProps from "./base-terminal-props";
 import BaseDiffProps from "./base-diff-props";
+import BaseDiffDecorations from "./base-diff-decorations";
 import BaseCommand from "./base-command";
 import BaseCommandParts from "./base-command-parts";
 import BaseDatePicker from "./base-date-picker";
@@ -193,8 +195,10 @@ const cases: Record<string, () => JSX.Element> = {
   "base-plot-paint": BasePlotPaint,
   "base-data-table-props": BaseDataTableProps,
   "base-data-table-rows": BaseDataTableRows,
+  "base-terminal-options": BaseTerminalOptions,
   "base-terminal-props": BaseTerminalProps,
   "base-diff-props": BaseDiffProps,
+  "base-diff-decorations": BaseDiffDecorations,
   "base-command": BaseCommand,
   "base-command-parts": BaseCommandParts,
   "base-date-picker": BaseDatePicker,

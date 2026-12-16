@@ -654,6 +654,14 @@ final class TextLayouts {
         return Math.min(count, owner[0].prepared.maxLines);
     }
 
+    /** Whether a final layout {@code l} is of justified text: its lines spread past their runs' advances. */
+    static boolean justified(Layout l) {
+        CharSequence text = l.getText();
+        if (!(text instanceof Spanned)) return false;
+        Owner[] owner = ((Spanned) text).getSpans(0, text.length(), Owner.class);
+        return owner.length > 0 && owner[0].prepared != null && owner[0].prepared.justify;
+    }
+
     /**
      * The layout to ask where characters are in a final layout {@code l}: the
      * same text, spans and width laid out without the {@code PrecomputedText},
@@ -1443,6 +1451,35 @@ final class TextLayouts {
             this.thicknessPx = thicknessPx;
             this.offsetPx = offsetPx;
             this.shiftPx = shiftPx;
+        }
+
+        /**
+         * {@code nsh_core::TextDecoration::underline_top} in px ({@code point}
+         * px a point): the top of a solid underline below the baseline, moved
+         * from {@code fontTop} to below the {@code descender} ink with a gap
+         * of its {@code thickness}, at least a point.
+         */
+        static float underlineTop(float fontTop, float thickness, float descender, float point) {
+            if (descender <= 0) return fontTop;
+            return Math.max(fontTop, descender + Math.max(thickness, point));
+        }
+
+        /**
+         * {@code nsh_core::DecorationDashes}: the room between the dashes of a
+         * dashed line {@code length} long and {@code thickness} thick, whose
+         * dashes are three thicknesses long, with gaps near two widened or
+         * narrowed so that the line starts and ends with a whole dash; 0 for a
+         * line too short for two dashes, drawn whole.
+         */
+        static float dashGap(float length, float thickness) {
+            float dash = thickness * 3, gap = thickness * 2;
+            if (!(dash > 0 && length > 2 * dash)) return 0;
+            // As many dashes as fit with gaps of at least `gap`, or one more
+            // with narrower gaps: whichever gaps are nearer `gap`.
+            float fewer = (float) Math.floor((length + gap) / (dash + gap));
+            float wider = fewer > 1 ? (length - fewer * dash) / (fewer - 1) : Float.POSITIVE_INFINITY;
+            float narrower = (length - (fewer + 1) * dash) / fewer;
+            return narrower <= 0 || Math.abs(wider - gap) < Math.abs(narrower - gap) ? wider : narrower;
         }
     }
 

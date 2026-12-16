@@ -61,7 +61,7 @@ use windows::{
                 DWRITE_BREAK_CONDITION, DWRITE_BREAK_CONDITION_NEUTRAL, DWRITE_FONT_FEATURE,
                 DWRITE_FONT_FEATURE_TAG, DWRITE_FONT_METRICS, DWRITE_FONT_STRETCH_NORMAL,
                 DWRITE_FONT_STYLE, DWRITE_FONT_STYLE_ITALIC, DWRITE_FONT_STYLE_NORMAL,
-                DWRITE_FONT_WEIGHT, DWRITE_GLYPH_OFFSET, DWRITE_GLYPH_RUN,
+                DWRITE_FONT_WEIGHT, DWRITE_GLYPH_METRICS, DWRITE_GLYPH_OFFSET, DWRITE_GLYPH_RUN,
                 DWRITE_GLYPH_RUN_DESCRIPTION, DWRITE_GRID_FIT_MODE_DEFAULT,
                 DWRITE_HIT_TEST_METRICS, DWRITE_INFORMATIONAL_STRING_WIN32_FAMILY_NAMES,
                 DWRITE_INLINE_OBJECT_METRICS, DWRITE_LINE_METRICS,
@@ -2138,7 +2138,12 @@ impl DWriteTextEngine {
             face: Shared(face.clone()),
             size,
             underline: (
-                f32::from(m.underlinePosition) * scale,
+                -nsh_core::TextDecoration::underline_top(
+                    Points(-f32::from(m.underlinePosition) * scale),
+                    Points(f32::from(m.underlineThickness) * scale),
+                    Points(descender_depth(face) * scale),
+                )
+                .0,
                 f32::from(m.underlineThickness) * scale,
             ),
             strikethrough: (
@@ -3314,11 +3319,22 @@ fn build_rendering_params(monitor: HMONITOR, symmetric: bool) -> Option<IDWriteR
     }
 }
 
+/// A run's stretch of one span, whose decoration lines `paint` draws once
+/// it has the line's all.
+struct DecorationPiece<'a> {
+    span: usize,
+    style: &'a ResolvedTextStyle,
+    font: &'a FontInfo,
+    x: f32,
+    width: f32,
+    baseline: f32,
+    over: Option<Color>,
+}
+
 /// Device resources text drawing shares (per device).
 struct Resources {
     generation: u64,
-    /// Dashes, round dots, square dots, round caps (wavy lines).
-    dashed: ID2D1StrokeStyle1,
+    /// Round dots, square dots, round caps (wavy lines).
     dots: ID2D1StrokeStyle1,
     square_dots: ID2D1StrokeStyle1,
     round: ID2D1StrokeStyle1,
@@ -3372,7 +3388,6 @@ fn resources(gfx: &Gfx) -> Option<Rc<Resources>> {
             unsafe { recorder.CreateSolidColorBrush(&crate::render::color_f(Color::BLACK), None)? };
         Ok(Resources {
             generation,
-            dashed: stroke(D2D1_CAP_STYLE_FLAT, Some(&[3.0, 2.0]))?,
             dots: stroke(D2D1_CAP_STYLE_ROUND, Some(&[0.0, 2.0]))?,
             square_dots: stroke(D2D1_CAP_STYLE_FLAT, Some(&[1.0, 1.0]))?,
             round: stroke(D2D1_CAP_STYLE_ROUND, None)?,
@@ -3507,6 +3522,9 @@ impl Painter<'_> {
                 .get(span_at(&text.spans, index))
                 .map_or(&default, |s| &s.style)
         };
+        // A line's decorated stretches, whose lines are drawn after its
+        // glyphs.
+        let mut pieces = Vec::new();
         for line in &layout.lines {
             // Shift the whole line by one sub-pixel delta so its left edge
             // lands on a whole device pixel without disturbing spacing between
@@ -3514,12 +3532,14 @@ impl Painter<'_> {
             // or inline spans).
             let line_left = ox + line.info.x.0;
             let line_ox = ox + (self.snap_x(line_left) - line_left);
+            pieces.clear();
             for run in &layout.runs[line.runs.clone()] {
                 let baseline = self.snap_y(oy + run.baseline);
                 let rtl = run.rtl();
                 let n = run.glyphs.len();
                 if let (Some(layers), None) = (&run.layers, over) {
-                    let s = style(run.indices.first().copied().unwrap_or(0));
+                    let first = run.indices.first().copied().unwrap_or(0);
+                    let s = style(first);
                     let draw_layers = |s: &ResolvedTextStyle| {
                         for l in layers.iter() {
                             self.glyphs(
@@ -3538,14 +3558,17 @@ impl Painter<'_> {
                     let hidden = |i: usize| style(run.indices[i]).hidden;
                     if !text.has_hidden() || !(0..n).any(hidden) {
                         draw_layers(s);
-                        self.decorate(
-                            s,
-                            &run.font,
-                            line_ox + run.left(),
-                            run.width(),
-                            baseline,
-                            None,
-                        );
+                        if !s.decoration.is_none() {
+                            pieces.push(DecorationPiece {
+                                span: span_at(&text.spans, first),
+                                style: s,
+                                font: &run.font,
+                                x: line_ox + run.left(),
+                                width: run.width(),
+                                baseline,
+                                over: None,
+                            });
+                        }
                         continue;
                     }
                     // Hidden runs draw nothing, and a color layer's glyphs (in
@@ -3574,7 +3597,17 @@ impl Painter<'_> {
                             draw_layers(s);
                             // SAFETY: as above.
                             unsafe { self.dc.PopAxisAlignedClip() };
-                            self.decorate(s, &run.font, line_ox + left, w, baseline, None);
+                            if !s.decoration.is_none() {
+                                pieces.push(DecorationPiece {
+                                    span: span_at(&text.spans, run.indices[i]),
+                                    style: s,
+                                    font: &run.font,
+                                    x: line_ox + left,
+                                    width: w,
+                                    baseline,
+                                    over: None,
+                                });
+                            }
                         }
                         pen += w;
                         i = j;
@@ -3611,29 +3644,51 @@ impl Painter<'_> {
                         over.unwrap_or(s.color),
                     );
                     let left = if rtl { origin - w } else { origin };
-                    self.decorate(s, &run.font, line_ox + left, w, baseline, over);
+                    if !s.decoration.is_none() {
+                        pieces.push(DecorationPiece {
+                            span,
+                            style: s,
+                            font: &run.font,
+                            x: line_ox + left,
+                            width: w,
+                            baseline,
+                            over,
+                        });
+                    }
                     pen += w;
                     i = j;
                 }
             }
+            // The pieces of one span side by side (its text in several
+            // fonts) make one line, whose dashes run on across them.
+            nsh_core::decoration_strokes(
+                &pieces,
+                |p| ((p.span, p.baseline), Points(p.x), Points(p.x + p.width)),
+                |run, left, right| {
+                    for piece in run {
+                        self.decorate(piece, (left.0, (right - left).0));
+                    }
+                },
+            );
         }
     }
 
-    /// Draws the underline / strikethrough of `width` points of text at
-    /// `(x, baseline)`.
+    /// Draws the underline / strikethrough of `piece`, part of a line
+    /// `extent` (left edge and width) its dashes are laid out over.
     ///
     /// Thicknesses, gaps and offsets are whole device pixels (at least
     /// one): a font's sub-pixel underline would otherwise blur the two
     /// lines of `double` into one, and dots and waves into a smudge.
-    fn decorate(
-        &self,
-        style: &ResolvedTextStyle,
-        font: &FontInfo,
-        x: f32,
-        width: f32,
-        baseline: f32,
-        over: Option<Color>,
-    ) {
+    fn decorate(&self, piece: &DecorationPiece<'_>, extent: (f32, f32)) {
+        let &DecorationPiece {
+            style,
+            font,
+            x,
+            width,
+            baseline,
+            over,
+            ..
+        } = piece;
         let d = style.decoration;
         if !d.underline && !d.line_through || width <= 0.0 {
             return;
@@ -3678,7 +3733,23 @@ impl Painter<'_> {
                         unsafe { self.dc.FillRectangle(&rect_f(x, y, width, t), brush) };
                     }
                 }
-                DecorationStyle::Dashed => stroke(&self.res.dashed),
+                DecorationStyle::Dashed => {
+                    // Whole dashes at both ends of the whole line; this
+                    // piece draws its part of them, their edges on whole
+                    // device pixels.
+                    let (left, length) = extent;
+                    let dashes = nsh_core::DecorationDashes::new(Points(length), Points(t));
+                    for (start, end) in dashes.within(Points(x - left), Points(x + width - left)) {
+                        let (start, end) = (self.snap_x(left + start.0), self.snap_x(left + end.0));
+                        if end > start {
+                            // SAFETY: as above.
+                            unsafe {
+                                self.dc
+                                    .FillRectangle(&rect_f(start, top, end - start, t), brush)
+                            };
+                        }
+                    }
+                }
                 // Round dots, a dot apart; thin dots stay square: round
                 // ones would only be antialiasing.
                 DecorationStyle::Dotted if t >= 3.0 * px => stroke(&self.res.dots),
@@ -3722,6 +3793,37 @@ impl Painter<'_> {
     }
 }
 
+/// How far the Latin descenders of `face` (`g j p q y`) reach below the
+/// baseline, in design units (0 when it has none of them).
+fn descender_depth(face: &IDWriteFontFace) -> f32 {
+    const CHARS: [u32; 5] = ['g' as u32, 'j' as u32, 'p' as u32, 'q' as u32, 'y' as u32];
+    let mut glyphs = [0u16; 5];
+    let mut metrics = [DWRITE_GLYPH_METRICS::default(); 5];
+    // SAFETY: COM calls on a live face with local buffers of the given
+    // lengths.
+    let ok = unsafe {
+        face.GetGlyphIndices(CHARS.as_ptr(), 5, glyphs.as_mut_ptr())
+            .is_ok()
+            && face
+                .GetDesignGlyphMetrics(glyphs.as_ptr(), 5, metrics.as_mut_ptr(), false)
+                .is_ok()
+    };
+    if !ok {
+        return 0.0;
+    }
+    glyphs
+        .iter()
+        .zip(&metrics)
+        // Glyph 0 is the font's missing glyph, not a descender.
+        .filter(|(g, _)| **g != 0)
+        .map(|(_, m)| {
+            // Bottom of the ink below the baseline: the advance box's
+            // height less the bearing under the ink, from the origin.
+            m.advanceHeight as f32 - m.bottomSideBearing as f32 - m.verticalOriginY as f32
+        })
+        .fold(0.0, f32::max)
+}
+
 /// The selection highlight's color: `selectionColor` or the system's
 /// highlight, a translucent color as written and an opaque one at about
 /// 30% (`nsh_core::selection::highlight_color`).
@@ -3733,6 +3835,43 @@ fn selection_tint(text: &AttributedText) -> Color {
         Color::rgba(c as u8, (c >> 8) as u8, (c >> 16) as u8, 255)
     });
     nsh_core::selection::highlight_color(base, nsh_core::geometry::percentage(0.3))
+}
+
+/// How far below the bottom of its frame a text's underlines may reach
+/// (points; 0 without underlines): an underline is moved below the
+/// descenders, under the line's own descent
+/// (`TextDecoration::underline_top`), and its
+/// view widens the clip of its content by this much, as a browser draws
+/// decorations outside the box (`overflow: hidden` still cuts them).
+pub(crate) fn underline_overflow(state: &ViewState) -> f32 {
+    let Some(drawn) = &state.text else { return 0.0 };
+    let underlined = || {
+        drawn
+            .text
+            .spans
+            .iter()
+            .filter(|s| s.style.decoration.underline)
+    };
+    if underlined().next().is_none() {
+        return 0.0;
+    }
+    let Some(layout) = drawn.layout.downcast::<WinLayout>() else {
+        return 0.0;
+    };
+    // The font's line: its bottom below the baseline, a point more for the
+    // thickness rounded to pixels (more than it can pass the frame by).
+    let font = layout
+        .runs
+        .iter()
+        .map(|run| run.font.underline.1 - run.font.underline.0 + 1.0)
+        .fold(0.0, f32::max);
+    // An explicit `underlineOffset` or `decorationThickness` (as
+    // `Painter::decorate` draws them) may reach further.
+    underlined().fold(font, |most, s| {
+        let thickness = s.style.decoration_thickness.map_or(font, |t| t.0 + 1.0);
+        let offset = s.style.underline_offset.map_or(font, |o| o.0);
+        most.max(offset.max(0.0) + thickness)
+    })
 }
 
 /// Draws a text view's text.

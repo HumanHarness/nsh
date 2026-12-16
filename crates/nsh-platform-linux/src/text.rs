@@ -85,6 +85,39 @@ fn from_pango(units: i32) -> f32 {
 unsafe extern "C" {
     fn hb_ot_metrics_get_position(font: *mut c_void, tag: u32, position: *mut i32) -> i32;
     fn hb_font_get_scale(font: *mut c_void, x: *mut i32, y: *mut i32);
+    fn hb_font_get_nominal_glyph(font: *mut c_void, unicode: u32, glyph: *mut u32) -> i32;
+    fn hb_font_get_glyph_extents(font: *mut c_void, glyph: u32, extents: *mut [i32; 4]) -> i32;
+}
+
+/// How far the ink of `g j p q y` in `font` at `size` points reaches below
+/// the baseline (0 when it has none of them, as an emoji font).
+fn latin_descender(font: &pango::Font, size: f32) -> f32 {
+    // SAFETY: as in `cap_and_x_height`.
+    let hb = unsafe { pango::ffi::pango_font_get_hb_font(font.to_glib_none().0) } as *mut c_void;
+    if hb.is_null() {
+        return 0.0;
+    }
+    let (mut sx, mut sy) = (0, 0);
+    // SAFETY: `hb` is a valid `hb_font_t`; both out pointers are locals.
+    unsafe { hb_font_get_scale(hb, &mut sx, &mut sy) };
+    if sy == 0 {
+        return 0.0;
+    }
+    let mut deepest = 0;
+    for c in ['g', 'j', 'p', 'q', 'y'] {
+        let mut glyph = 0;
+        // x bearing, y bearing (top, y-up), width, height (negative).
+        let mut extents = [0; 4];
+        // SAFETY: as above; the out pointers are locals.
+        let found = unsafe {
+            hb_font_get_nominal_glyph(hb, c as u32, &mut glyph) != 0
+                && hb_font_get_glyph_extents(hb, glyph, &mut extents) != 0
+        };
+        if found {
+            deepest = deepest.max(-(extents[1] + extents[3]));
+        }
+    }
+    deepest as f32 / sy as f32 * size
 }
 
 /// The cap height and x height (points) of `font` at `size` points, from
@@ -1031,8 +1064,14 @@ impl PangoTextEngine {
         let info = Arc::new(FontInfo {
             desc: desc.into(),
             size,
+            // Below the font's descenders (`TextDecoration::underline_top`).
             underline: (
-                from_pango(metrics.underline_position()),
+                -nsh_core::TextDecoration::underline_top(
+                    Points(-from_pango(metrics.underline_position())),
+                    Points(from_pango(metrics.underline_thickness())),
+                    Points(latin_descender(font, size)),
+                )
+                .0,
                 from_pango(metrics.underline_thickness()),
             ),
             strikethrough: (
@@ -2537,6 +2576,42 @@ pub(crate) fn selectable(state: &ViewState) -> bool {
 }
 
 /// Draws a text view's text.
+/// How far below the bottom of its frame a text's underlines may reach
+/// (points; 0 without underlines): an underline is moved below the
+/// descenders, under the line's own descent, and its view widens the clip
+/// and damage of its content by this much, as a browser draws decorations
+/// outside the box (`overflow: hidden` still cuts them).
+pub(crate) fn underline_overflow(state: &ViewState) -> f32 {
+    let Some(drawn) = &state.text else { return 0.0 };
+    let underlined = || {
+        drawn
+            .text
+            .spans
+            .iter()
+            .filter(|s| s.style.decoration.underline)
+    };
+    if underlined().next().is_none() {
+        return 0.0;
+    }
+    let Some(layout) = drawn.layout.downcast::<LinuxLayout>() else {
+        return 0.0;
+    };
+    // The font's line: its bottom below the baseline, a point more for the
+    // thickness rounded to pixels (more than it can pass the frame by).
+    let font = layout
+        .runs
+        .iter()
+        .map(|run| run.font.underline.1 - run.font.underline.0 + 1.0)
+        .fold(0.0, f32::max);
+    // An explicit `underlineOffset` or `decorationThickness` may reach
+    // further.
+    underlined().fold(font, |most, s| {
+        let thickness = s.style.decoration_thickness.map_or(font, |t| t.0 + 1.0);
+        let offset = s.style.underline_offset.map_or(font, |o| o.0);
+        most.max(offset.max(0.0) + thickness)
+    })
+}
+
 pub(crate) fn draw(snapshot: &gtk::Snapshot, state: &ViewState) {
     let Some(drawn) = &state.text else { return };
     if drawn.text.has_backgrounds()
@@ -2639,9 +2714,27 @@ fn build(
     }
     let default = ResolvedTextStyle::default();
     let px = device_pixel();
-    for run in &layout.runs {
+    // One underline per line: a line set in several fonts (a CJK fallback
+    // beside Latin) draws it at its lowest top and thickest, as one
+    // continuous line rather than steps at each font change.
+    let mut underlines = vec![(0.0f32, 0.0f32); layout.runs.len()];
+    for line in &layout.lines {
+        let runs = &layout.runs[line.runs.clone()];
+        let top = runs
+            .iter()
+            .map(|r| r.font.underline.0)
+            .fold(f32::INFINITY, f32::min);
+        let thickness = runs.iter().map(|r| r.font.underline.1).fold(0.0, f32::max);
+        underlines[line.runs.clone()].fill((top, thickness));
+    }
+    let mut pieces = Vec::new();
+    for (index, run) in layout.runs.iter().enumerate() {
         let Some(font) = main_font(&run.font.desc) else {
             continue;
+        };
+        let underline = match underlines[index] {
+            (top, _) if top.is_finite() => underlines[index],
+            _ => run.font.underline,
         };
         let baseline = content.origin.y.0 + run.baseline;
         let mut x = content.origin.x.0 + run.x;
@@ -2694,11 +2787,32 @@ fn build(
             ) {
                 snapshot.append_node(node);
             }
-            decorate(&snapshot, style, &run.font, x, width, baseline);
+            if !style.decoration.is_none() {
+                pieces.push(DecorationPiece {
+                    span,
+                    style,
+                    font: &run.font,
+                    underline,
+                    x,
+                    width,
+                    baseline,
+                });
+            }
             x += width;
             i = j;
         }
     }
+    // The pieces of one span side by side (its text in several fonts) make
+    // one line, whose dashes run on across them.
+    nsh_core::decoration_strokes(
+        &pieces,
+        |p| ((p.span, p.baseline), Points(p.x), Points(p.x + p.width)),
+        |run, left, right| {
+            for piece in run {
+                decorate(&snapshot, piece, (left.0, (right - left).0));
+            }
+        },
+    );
     if text.shadow.is_some() {
         snapshot.pop();
     }
@@ -2726,20 +2840,36 @@ fn device_pixel() -> f32 {
     }
 }
 
-/// Draws the underline / strikethrough of `width` points of text at
-/// `(x, baseline)`.
+/// A run's stretch of one span, whose decoration lines `build` draws once it
+/// has them all.
+struct DecorationPiece<'a> {
+    span: usize,
+    style: &'a ResolvedTextStyle,
+    font: &'a FontInfo,
+    /// The top of the line's underline above the baseline, and its
+    /// thickness.
+    underline: (f32, f32),
+    x: f32,
+    width: f32,
+    baseline: f32,
+}
+
+/// Draws the underline / strikethrough of `piece`, part of a line `extent`
+/// (left edge and width) its dashes are laid out over.
 ///
 /// Thicknesses, gaps and offsets are whole device pixels (at least one):
 /// a font's sub-pixel underline would otherwise blur the two lines of
 /// `double` into one, and dots and waves into a smudge.
-fn decorate(
-    snapshot: &gtk::Snapshot,
-    style: &ResolvedTextStyle,
-    font: &FontInfo,
-    x: f32,
-    width: f32,
-    baseline: f32,
-) {
+fn decorate(snapshot: &gtk::Snapshot, piece: &DecorationPiece<'_>, extent: (f32, f32)) {
+    let &DecorationPiece {
+        style,
+        font,
+        underline,
+        x,
+        width,
+        baseline,
+        ..
+    } = piece;
     let d = style.decoration;
     if !d.underline && !d.line_through || width <= 0.0 {
         return;
@@ -2763,7 +2893,22 @@ fn decorate(
                     snapshot.append_color(&color, &graphene::Rect::new(x, y, width, thickness));
                 }
             }
-            DecorationStyle::Dotted | DecorationStyle::Dashed | DecorationStyle::Wavy => {
+            DecorationStyle::Dashed => {
+                // Whole dashes at both ends of the whole line; this piece
+                // draws its part of them, their edges on whole device
+                // pixels.
+                let (left, length) = extent;
+                let edge = |v: f32| (v / px).round() * px;
+                let dashes = nsh_core::DecorationDashes::new(Points(length), Points(thickness));
+                for (start, end) in dashes.within(Points(x - left), Points(x + width - left)) {
+                    let (start, end) = (edge(left + start.0), edge(left + end.0));
+                    if end > start {
+                        let dash = graphene::Rect::new(start, top, end - start, thickness);
+                        snapshot.append_color(&color, &dash);
+                    }
+                }
+            }
+            DecorationStyle::Dotted | DecorationStyle::Wavy => {
                 let path = gsk::PathBuilder::new();
                 path.move_to(x, mid);
                 let stroke = gsk::Stroke::new(thickness);
@@ -2781,9 +2926,7 @@ fn decorate(
                     }
                 } else {
                     path.line_to(x + width, mid);
-                    let dash = if style.decoration_style == DecorationStyle::Dashed {
-                        [thickness * 3.0, thickness * 2.0]
-                    } else if thickness >= 3.0 * px {
+                    let dash = if thickness >= 3.0 * px {
                         // Round dots, a dot apart.
                         stroke.set_line_cap(gsk::LineCap::Round);
                         [0.0, thickness * 2.0]
@@ -2801,9 +2944,9 @@ fn decorate(
     if d.underline {
         let top = match style.underline_offset {
             Some(offset) => baseline + offset.0,
-            None => baseline - font.underline.0,
+            None => baseline - underline.0,
         };
-        line(top, font.underline.1);
+        line(top, underline.1);
     }
     if d.line_through {
         line(baseline - font.strikethrough.0, font.strikethrough.1);
