@@ -11,8 +11,8 @@ handle) and `crates/nsh-engine/src/gpu.rs` (the runtime) are the reference; this
 
 - **`nsh-gpu`** is what an app's crate depends on: the `GpuRenderer` trait (`prepare`, `set_prop`,
   `set_animated_number` / `set_animated_color`, `animating`, `render`), `GpuContext` (device, queue, cloneable
-  `GpuWaker` via `waker()`), `GpuFrame` (device, queue, target view, format, pixel size, scale, time, encoder, `emit`,
-  `on_gpu_done`), and the registration: `GpuRegistry::gpu_renderer(name, make)` on a UI
+  `GpuWaker` via `waker()`), `GpuFrame` (device, queue, target view, format, pixel size, scale, time, `shown_at`,
+  `keep`, encoder, `emit`, `on_gpu_done`), and the registration: `GpuRegistry::gpu_renderer(name, make)` on a UI
   set's `Registry` (from its `#[native_module]` function), `GpuViewExt::renderer(make)` on a Rust `gpu_view()`. It
   re-exports `wgpu` so the app's code and NSH's runtime use one version.
 - **The core** never names wgpu. A renderer's factory is a `GpuSource` (`Arc<dyn Any + Send + Sync>`, equal by
@@ -45,6 +45,27 @@ handle) and `crates/nsh-engine/src/gpu.rs` (the runtime) are the reference; this
   polls with bounded exponential backoff while any are pending (until all complete or the device is lost) so they fire
   even after the display clock pauses.
 
+## Display timing and kept frames
+
+- **When a frame is shown** (`GpuFrame::shown_at`): a backend that knows its display's timing calls
+  `GpuViews::set_display(shown, period)` before a tick on its display clock: when what the tick shows reaches the
+  screen, and the refresh period. The tick sends it with `Command::Frame`; each frame submitted records the display
+  frame it was asked at (`SharedFrames::asked`), and the tick that collects it counts the display frames between
+  (`Lag`, at most `MAX_LAG`, else a stall that says nothing of the next frame). A frame is told `shown + lag ×
+  period`. Ticks off the display clock (a wake-up's `ready`, a deadline's frame) set nothing: their frames are told
+  `None` and measure nothing.
+  - **macOS**: the display link's `targetTimestamp` (`Surface::display_target`, converted from `CACurrentMediaTime`
+    to `Instant`); a frame asked at one display frame is collected at the next, so the lag is 1.
+  - **Windows**: `DwmGetCompositionTimingInfo`: the vertical blank after now (the window's swap chain presents with
+    `Present(1)`) plus one refresh for the compositor, converted from QPC to `Instant`. A prediction: nothing reports
+    when the compositor actually showed the frame.
+  - **Linux, iOS, Android, web**: not told yet (`None`).
+- **Kept frames** (`GpuFrame::keep`): a renderer that animates to play something at its own rate (a film at 24 or 30
+  fps on a 60 or 120 Hz display) keeps the frame on screen at a display frame that would show the same picture.
+  Nothing is submitted, `SharedFrames::asked` is left as it was, and the tick collects nothing new, so a kept frame
+  costs a render-thread round and no GPU work. Android presents a window texture once acquired and the web's canvas
+  shows each texture asked for, so neither is keepable: `keep` answers `false` and the renderer draws.
+
 ## External wake and completion callbacks
 
 - **Wake path per platform**: `GpuWaker::wake()` sets `external_dirty` (`SeqCst` swap) and `due` (`SeqCst` store); only
@@ -70,7 +91,11 @@ handle) and `crates/nsh-engine/src/gpu.rs` (the runtime) are the reference; this
   command arrives or a callback completes). There is no arbitrary time cutoff: polling continues at 32 ms until every
   pending callback fires or `wgpu::Device::set_device_lost_callback` fires, then returns to blocking `rx.recv()`.
 - **Rejected alternatives**:
-  - Keeping `animating() == true` for 24/30 fps media views wastes 60/120 Hz display-link renders and battery while idle.
+  - Keeping `animating() == true` for 24/30 fps media views wastes 60/120 Hz display-link renders and battery while idle,
+    unless the renderer keeps the frames it would only repeat (`GpuFrame::keep`). A media view that must land on the
+    display frame its picture is due at (a film played against a sound clock) animates while it plays and keeps them;
+    a waker driven by a timer thread wakes by that thread's lateness (about 15.6 ms on Windows' default timer) and then
+    waits for the next display frame, which makes uneven gaps between frames shown.
   - Calling `frame.queue().on_submitted_work_done(...)` directly inside `GpuRenderer::render` binds to the *previous*
     submission because `nsh-engine` submits the current frame's encoder after `render()` returns.
   - A fixed 2 s poll cutoff risks leaking externally imported `IOSurface` / `DMA-BUF` handles under heavy GPU load.

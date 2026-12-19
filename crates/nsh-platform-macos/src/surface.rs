@@ -376,6 +376,10 @@ pub(crate) struct Surface {
     pub(crate) perf_mode: RefCell<Option<PerfMode>>,
     /// When the last frame ran (`CACurrentMediaTime`).
     last_tick: Cell<f64>,
+    /// While a display link frame runs: when what it commits reaches the
+    /// screen (the link's `targetTimestamp`, `CACurrentMediaTime`'s clock)
+    /// and the display's period ([`Surface::display_target`]).
+    target: Cell<Option<(f64, f64)>>,
     /// The frame running now is a display frame, not a deadline's step
     /// without one ([`Surface::display_frame`]).
     drawn: Cell<bool>,
@@ -533,6 +537,7 @@ impl Surface {
             perf_toggle: RefCell::new(None),
             perf_mode: RefCell::new(None),
             last_tick: Cell::new(0.0),
+            target: Cell::new(None),
             drawn: Cell::new(false),
             applying: Cell::new(false),
             drain_after_apply: Cell::new(false),
@@ -1596,6 +1601,21 @@ impl Surface {
         });
     }
 
+    /// While a display link frame runs: when what it commits reaches the
+    /// screen, on [`Instant`]'s clock, and the display's period. `None`
+    /// off the display link (a deadline's frame, a wake-up).
+    pub(crate) fn display_target(&self) -> Option<(Instant, Duration)> {
+        let (target, period) = self.target.get()?;
+        let ahead = target - objc2_quartz_core::CACurrentMediaTime();
+        let now = Instant::now();
+        let shown = if ahead >= 0.0 {
+            now + Duration::from_secs_f64(ahead)
+        } else {
+            now.checked_sub(Duration::from_secs_f64(-ahead))?
+        };
+        Some((shown, Duration::from_secs_f64(period.max(0.0))))
+    }
+
     /// Whether `nsh test --target` drives the app ([`Surface::set_test_model`]).
     pub(crate) fn testing(&self) -> bool {
         #[cfg(feature = "dev")]
@@ -1617,7 +1637,10 @@ impl Surface {
             return;
         }
         let now = link.timestamp();
-        self.frame(now, link.targetTimestamp() - link.timestamp(), true);
+        let target = link.targetTimestamp();
+        self.target.set(Some((target, target - now)));
+        self.frame(now, target - now, true);
+        self.target.set(None);
         // The frame may have made the link again, from another window.
         let current = self.link.borrow();
         let Some(current) = current.as_ref() else {

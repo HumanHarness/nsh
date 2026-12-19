@@ -41,12 +41,22 @@
 //! the view's props, its size or its scale changed, and on every display
 //! frame while [`GpuRenderer::animating`] says so.
 //!
+//! A renderer playing something on the display's clock (a video, a film at
+//! its own frame rate) animates while it plays and draws, at each display
+//! frame, what is due when that frame reaches the screen
+//! ([`GpuFrame::shown_at`]); a display frame that would show the same
+//! picture keeps the one on screen ([`GpuFrame::keep`]) and costs nothing
+//! on the GPU.
+//!
 //! The device is shared by the views of a surface: a high-performance
 //! adapter, with all of its features and limits (read them from
 //! [`GpuContext::device`]). Where no GPU answers, GPU views draw nothing of
 //! their own.
 
-use std::{sync::Arc, time::Duration};
+use std::{
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 use nsh_core::{
     JsonValue, Rgba,
@@ -209,6 +219,9 @@ pub struct GpuFrame<'a> {
     height: u32,
     scale: f32,
     time: Duration,
+    shown: Option<Instant>,
+    keepable: bool,
+    kept: bool,
     encoder: &'a mut wgpu::CommandEncoder,
     events: &'a mut Vec<GpuEvent>,
     on_gpu_done: Vec<Box<dyn FnOnce() + Send + 'static>>,
@@ -237,6 +250,12 @@ pub struct GpuFrameParts<'a> {
     pub encoder: &'a mut wgpu::CommandEncoder,
     /// Where its events go.
     pub events: &'a mut Vec<GpuEvent>,
+    /// When the frame is expected on screen ([`GpuFrame::shown_at`]), where
+    /// the runtime can tell.
+    pub shown: Option<Instant>,
+    /// The runtime can keep the frame on screen instead of this one
+    /// ([`GpuFrame::keep`]).
+    pub keepable: bool,
 }
 
 impl<'a> GpuFrameParts<'a> {
@@ -264,7 +283,24 @@ impl<'a> GpuFrameParts<'a> {
             time,
             encoder,
             events,
+            shown: None,
+            keepable: false,
         }
+    }
+
+    /// The frame is expected on screen at `at` ([`GpuFrame::shown_at`]).
+    #[must_use]
+    pub fn shown_at(mut self, at: Instant) -> Self {
+        self.shown = Some(at);
+        self
+    }
+
+    /// The runtime can keep the frame on screen instead of this one
+    /// ([`GpuFrame::keep`]).
+    #[must_use]
+    pub fn keepable(mut self) -> Self {
+        self.keepable = true;
+        self
     }
 }
 
@@ -282,6 +318,8 @@ impl<'a> GpuFrame<'a> {
             time,
             encoder,
             events,
+            shown,
+            keepable,
         } = parts;
         Self {
             device,
@@ -292,6 +330,9 @@ impl<'a> GpuFrame<'a> {
             height,
             scale,
             time,
+            shown,
+            keepable,
+            kept: false,
             encoder,
             events,
             on_gpu_done: Vec::new(),
@@ -368,6 +409,35 @@ impl<'a> GpuFrame<'a> {
     /// Since the renderer was made: what an animation reads.
     pub fn time(&self) -> Duration {
         self.time
+    }
+
+    /// When the frame is expected to reach the screen: the display frame
+    /// the platform shows it at, which the runtime predicts from the
+    /// display's timing and from how many display frames its frames have
+    /// lately taken from being asked to being shown. `None` where the
+    /// platform does not tell its display's timing (the frame is then shown
+    /// as soon as it is done). What a renderer playing on a clock draws:
+    /// the picture due at this instant, and any sound beside it lined up
+    /// with it.
+    pub fn shown_at(&self) -> Option<Instant> {
+        self.shown
+    }
+
+    /// Keeps the frame on screen instead of this one, when this one would
+    /// show the same picture (a film whose next frame is not due at this
+    /// display frame): nothing encoded is submitted or shown, and
+    /// [`Self::target`]'s contents are let go. `false` where the runtime
+    /// cannot keep a frame (the web's canvas, which shows each frame asked
+    /// for): the renderer then draws the frame as usual.
+    pub fn keep(&mut self) -> bool {
+        self.kept = self.keepable;
+        self.kept
+    }
+
+    /// Whether [`Self::keep`] kept the frame on screen (runtime internal).
+    #[doc(hidden)]
+    pub fn kept(&self) -> bool {
+        self.kept
     }
 
     /// The encoder the frame's commands go to; NSH submits it.
