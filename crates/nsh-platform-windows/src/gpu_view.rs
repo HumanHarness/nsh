@@ -308,6 +308,11 @@ fn frame(surface: &Rc<Surface>) -> bool {
         let Some(views) = views.as_mut() else {
             return false;
         };
+        // The frames shown now reach the screen at the compositor's next
+        // frame: what the frames asked are told (`GpuFrame::shown_at`).
+        if let Some((shown, period)) = display_target() {
+            views.set_display(shown, period);
+        }
         views.tick(|id| new.push(id));
         let drawn: Vec<NshView> = (shown.iter())
             .filter(|v| new.contains(&v.id()))
@@ -327,6 +332,44 @@ fn frame(surface: &Rc<Surface>) -> bool {
         .views
         .as_ref()
         .is_some_and(GpuViews::wants_frame)
+}
+
+/// When what a frame of the ticker draws reaches the screen, on
+/// [`std::time::Instant`]'s clock, and the compositor's refresh period, from
+/// the compositor's timing (`DwmGetCompositionTimingInfo`): the window's
+/// flip-model swap chain presents at the next vertical blank after now
+/// (`Present(1)`), and the compositor shows what it took then one refresh
+/// later. `None` while nothing composes.
+fn display_target() -> Option<(std::time::Instant, std::time::Duration)> {
+    use std::time::{Duration, Instant};
+
+    use windows::Win32::{
+        Graphics::Dwm::{DWM_TIMING_INFO, DwmGetCompositionTimingInfo},
+        System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency},
+    };
+    let mut info = DWM_TIMING_INFO {
+        cbSize: std::mem::size_of::<DWM_TIMING_INFO>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: a plain query into a buffer of the size `cbSize` names.
+    unsafe { DwmGetCompositionTimingInfo(Default::default(), &mut info) }.ok()?;
+    let (mut now, mut frequency) = (0i64, 0i64);
+    // SAFETY: local out values.
+    unsafe {
+        QueryPerformanceCounter(&mut now).ok()?;
+        QueryPerformanceFrequency(&mut frequency).ok()?;
+    }
+    let period = info.qpcRefreshPeriod as i64;
+    if period <= 0 || frequency <= 0 || info.qpcVBlank == 0 {
+        return None;
+    }
+    let vblank = info.qpcVBlank as i64;
+    // The next vertical blank after now, then the compositor's refresh.
+    let next = vblank + ((now - vblank).div_euclid(period) + 1) * period;
+    let shown = next + period;
+    let secs = |qpc: i64| qpc as f64 / frequency as f64;
+    let at = Instant::now() + Duration::from_secs_f64(secs(shown - now).max(0.0));
+    Some((at, Duration::from_secs_f64(secs(period))))
 }
 
 /// Before every frame of a window: sends the views whose shared texture

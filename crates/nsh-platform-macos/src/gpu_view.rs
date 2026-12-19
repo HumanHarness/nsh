@@ -361,6 +361,12 @@ fn frame(surface: &Rc<Surface>, sight: bool) -> bool {
         let Some(views) = views.as_mut() else {
             return false;
         };
+        // On the display link, the frames shown now reach the screen at
+        // its target time: what the frames asked are told
+        // (`GpuFrame::shown_at`).
+        if let Some((shown, period)) = surface.display_target() {
+            views.set_display(shown, period);
+        }
         views.tick(|id| new.push(id));
         for id in &new {
             let Some(view) = shown.iter().find(|v| v.id() == *id) else {
