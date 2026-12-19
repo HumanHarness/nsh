@@ -38,7 +38,7 @@ export function createGestures(invoke, values, reactive, dom, live, wake) {
     const lifted=touch.phase==="end"||touch.phase==="cancel";
     for(const p of touch.points)if(touch.phase==="start"&&p.changed)paths.set(p.identifier,p.path.filter(id=>handlers.get(node(id))?.size));
     const down=touch.points.filter(p=>!lifted||!p.changed),changed=touch.points.filter(p=>p.changed);if(!changed.length)return;
-    const event={...point(changed[0]),touches:down.map(point),changedTouches:changed.map(point),stopped:false,stopPropagation(){this.stopped=true;}};event.nativeEvent=event;
+    const event={...point(changed[0]),touches:down.map(point),changedTouches:changed.map(point),modifiers:touch.modifiers,stopped:false,stopPropagation(){this.stopped=true;}};event.nativeEvent=event;
     const path=paths.get(changed[0].identifier)??[];
     if(touch.phase==="start"||touch.phase==="move")negotiation=update(gesture,event,touch.phase==="start"&&touch.points.length===1);
     try{
