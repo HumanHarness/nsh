@@ -168,6 +168,12 @@ impl Browser {
                 // they made a profile in the temp directory 150 MB.
                 "--disable-component-update",
                 "--disable-background-networking",
+                // WebGPU on every machine, also one with no GPU (a cloud
+                // container, CI): headless Chrome hands a page no WebGPU
+                // adapter there, and an app that draws with WebGPU would show
+                // nothing; with this it draws on SwiftShader, on the CPU. The
+                // browser only opens the app under test.
+                "--enable-unsafe-webgpu",
                 "about:blank",
             ])
             .stdin(Stdio::null());
