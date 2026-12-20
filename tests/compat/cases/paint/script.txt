@@ -230,9 +230,11 @@ style id:cursor-s-resize cursor s-resize
 style id:cursor-w-resize cursor w-resize
 style id:cursor-class-nwse cursor nwse-resize
 style id:cursor-class-nesw cursor nesw-resize
+style id:cursor-colored cursorColor #ff716cff
 style id:cursor-dynamic cursor crosshair
 tap id:cursor-dynamic
 style id:cursor-dynamic cursor none
+nostyle id:cursor-colored cursorColor
 tap id:cursor-dynamic
 style id:cursor-dynamic cursor crosshair
 style id:tinted tintColor #ff9500ff
@@ -252,6 +254,7 @@ covers [styles] outlineOffset
 covers [styles] visibility
 covers [styles] overflow
 covers [styles] cursor
+covers [styles] cursorColor
 covers [styles] tintColor
 covers [styles] transformOrigin
 covers [styles] backfaceVisibility

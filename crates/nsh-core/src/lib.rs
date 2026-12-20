@@ -22,6 +22,7 @@ pub mod color;
 mod core;
 mod css;
 mod css_named;
+mod cursor_art;
 pub mod desktop;
 pub mod drag;
 mod effects;
@@ -140,6 +141,7 @@ pub use crate::{
         ApplyError, CommitPhases, Core, ListBind, ListScrollPosition, MAX_TREE_DEPTH, Measurement,
         WorkCounts, set_part_requester,
     },
+    cursor_art::CursorArt,
     effects::{
         BackdropMaterial, BlendMode, BoxShadow, ClipInset, ColorStop, Cursor, Effects, Filter,
         Glass, GlassEffect, Gradient, GradientKind, GradientSize, KeyframeAnimation, Keyframes,

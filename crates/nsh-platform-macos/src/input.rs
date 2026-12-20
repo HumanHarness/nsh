@@ -59,7 +59,7 @@ use std::{
 
 use dispatch2::{DispatchQueue, DispatchTime};
 use nsh_core::{
-    AuxClickButton, AuxClickEvent, Command, Cursor, EventKind, EventPayload, GestureValues,
+    AuxClickButton, AuxClickEvent, Color, Command, Cursor, EventKind, EventPayload, GestureValues,
     MouseButton, MouseEvent, NodeId, PayloadValue, PinchEvent, PinchPhase, PointerEvents, ROOT_ID,
     TouchEvent, TouchPhase, TouchPoint, ViewKind,
     desktop::{ResizeEdge, WindowControl},
@@ -74,9 +74,9 @@ use nsh_core::{
 };
 use objc2::{AnyThread, ClassType, rc::Retained, sel};
 use objc2_app_kit::{
-    NSCursor, NSCursorFrameResizeDirections, NSCursorFrameResizePosition, NSEvent, NSEventMask,
-    NSEventModifierFlags, NSEventPhase, NSEventTrackingRunLoopMode, NSEventType, NSImage, NSView,
-    NSWindow,
+    NSBitmapFormat, NSBitmapImageRep, NSCursor, NSCursorFrameResizeDirections,
+    NSCursorFrameResizePosition, NSDeviceRGBColorSpace, NSEvent, NSEventMask, NSEventModifierFlags,
+    NSEventPhase, NSEventTrackingRunLoopMode, NSEventType, NSImage, NSView, NSWindow,
 };
 use objc2_foundation::{NSDate, NSSize};
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -194,7 +194,7 @@ pub(crate) struct Input {
     /// The cursor this surface last set (`None`: another may show, a
     /// hosted view's or another app's) — `NSCursor::currentCursor` is
     /// another object than the one set when the pointer is customized.
-    cursor: Cell<Option<Cursor>>,
+    cursor: Cell<Option<Look>>,
     /// Cursor-affecting state changed during a batch and needs one
     /// synchronous refresh at [`content_moved`].
     cursor_dirty: Cell<bool>,
@@ -578,7 +578,7 @@ pub(crate) fn style_changed(surface: &Surface, view: &NshView, old: &nsh_core::V
     let cursor_affected = {
         let s = view.state();
         let new = s.style();
-        old.cursor != new.cursor || old.hidden != new.hidden
+        old.cursor != new.cursor || old.cursor_color != new.cursor_color || old.hidden != new.hidden
     };
     if cursor_affected {
         surface.input.cursor_dirty.set(true);
@@ -626,6 +626,86 @@ fn cursor_of(cursor: Cursor) -> Option<Cursor> {
         Cursor::Auto => None,
         other => Some(other),
     }
+}
+
+/// A pointer's shape and the color that fills it (`cursorColor`; `None`:
+/// AppKit's own look, also for the shapes NSH does not draw).
+type Look = (Cursor, Option<Color>);
+
+/// Shows `look` and remembers it.
+fn set_look(surface: &Surface, look: Look) {
+    let (cursor, color) = look;
+    match color {
+        Some(color) => colored_cursor(cursor, color).set(),
+        None => ns_cursor(cursor).set(),
+    }
+    surface.input.cursor.set(Some(look));
+}
+
+/// A cursor NSH drew, and what it was drawn for.
+type DrawnCursor = ((Cursor, Color), Retained<NSCursor>);
+
+/// `cursor` filled with `color` ([`Cursor::art`]): a picture at one, two and
+/// four pixels a point, for sharp screens and enlarged pointers. The last
+/// few are kept, as a drag goes back and forth between its colors.
+fn colored_cursor(cursor: Cursor, color: Color) -> Retained<NSCursor> {
+    const KEPT: usize = 8;
+    thread_local! {
+        static DRAWN: RefCell<Vec<DrawnCursor>> =
+            const { RefCell::new(Vec::new()) };
+    }
+    DRAWN.with_borrow_mut(|drawn| {
+        if let Some((_, c)) = drawn.iter().find(|(key, _)| *key == (cursor, color)) {
+            return c.clone();
+        }
+        let made = draw_cursor(cursor, color).unwrap_or_else(|| ns_cursor(cursor));
+        if drawn.len() == KEPT {
+            drawn.remove(0);
+        }
+        drawn.push(((cursor, color), made.clone()));
+        made
+    })
+}
+
+fn draw_cursor(cursor: Cursor, color: Color) -> Option<Retained<NSCursor>> {
+    let art = cursor.art(color)?;
+    let size = NSSize::new(art.size.0.into(), art.size.1.into());
+    let image = NSImage::initWithSize(NSImage::alloc(), size);
+    for scale in [1.0, 2.0, 4.0] {
+        let (width, height) = art.pixel_size(scale);
+        let pixels = art.pixels(scale);
+        // SAFETY: null planes have AppKit allocate `height` rows of
+        // `width * 4` bytes, as many as `pixels` holds, at `bitmapData`.
+        let rep = unsafe {
+            let rep = NSBitmapImageRep::initWithBitmapDataPlanes_pixelsWide_pixelsHigh_bitsPerSample_samplesPerPixel_hasAlpha_isPlanar_colorSpaceName_bitmapFormat_bytesPerRow_bitsPerPixel(
+                NSBitmapImageRep::alloc(),
+                std::ptr::null_mut(),
+                width as isize,
+                height as isize,
+                8,
+                4,
+                true,
+                false,
+                NSDeviceRGBColorSpace,
+                NSBitmapFormat::AlphaNonpremultiplied,
+                width as isize * 4,
+                32,
+            )?;
+            let data = rep.bitmapData();
+            if data.is_null() {
+                return None;
+            }
+            std::ptr::copy_nonoverlapping(pixels.as_ptr(), data, pixels.len());
+            rep
+        };
+        rep.setSize(size);
+        image.addRepresentation(&rep);
+    }
+    Some(NSCursor::initWithImage_hotSpot(
+        NSCursor::alloc(),
+        &image,
+        objc2_foundation::NSPoint::new(art.hot_spot.0.into(), art.hot_spot.1.into()),
+    ))
 }
 
 /// The AppKit cursor of `cursor` (AppKit has no public wait, progress or
@@ -720,21 +800,31 @@ fn invisible_cursor() -> Retained<NSCursor> {
 /// The cursor over `view`: the innermost view's that asks for one (the
 /// I-beam over selectable text).
 fn cursor_at(view: &NshView) -> Cursor {
+    look_at(view).0
+}
+
+/// [`cursor_at`], with the color of the view that asks for it.
+fn look_at(view: &NshView) -> Look {
+    let plain = |cursor| (cursor, None);
     chain(view)
         .iter()
         .find_map(|v| {
             let s = v.state();
             cursor_of(s.style().cursor)
-                .or_else(|| s.props().window_resize.map(resize_cursor))
-                .or_else(|| crate::text::selectable(&s).then_some(Cursor::Text))
+                .map(|cursor| {
+                    let color = s.style().cursor_color;
+                    (cursor, color.filter(|c| cursor.art(*c).is_some()))
+                })
+                .or_else(|| s.props().window_resize.map(resize_cursor).map(plain))
+                .or_else(|| crate::text::selectable(&s).then_some(plain(Cursor::Text)))
                 .or_else(|| {
                     (v == view
                         && crate::selectable_view::is_area_text(v, &s)
                         && !crate::selectable_view::cursor_above(v))
-                    .then_some(Cursor::Text)
+                    .then_some(plain(Cursor::Text))
                 })
         })
-        .unwrap_or(Cursor::Default)
+        .unwrap_or(plain(Cursor::Default))
 }
 
 /// Whether `(x, y)` (root coordinates) is on a pressable link span of text
@@ -764,15 +854,24 @@ fn set_cursor_at(surface: &Surface, root: &NshView, x: f32, y: f32, always: bool
         // A scroll bar is the window's chrome, not the content's: dragging
         // its thumb shows the arrow wherever the mouse goes (#6001).
         if matches!(pointer.mode, Mode::Thumb(..)) {
-            if let Some(cursor) = cursor_to_set(always, surface.input.cursor.get(), Cursor::Default)
-            {
-                ns_cursor(cursor).set();
-                surface.input.cursor.set(Some(cursor));
+            let arrow = (Cursor::Default, None);
+            if let Some(look) = cursor_to_set(always, surface.input.cursor.get(), arrow) {
+                set_look(surface, look);
             }
             return;
         }
-        let Some(cursor) = cursor_to_set(always, surface.input.cursor.get(), Cursor::Grabbing)
-        else {
+        // A press keeps its pointer wherever it goes, but a colored one
+        // tells what the drag does now: it follows its view's color, and
+        // goes back to the view's plain pointer with it.
+        let held = look_at(&pointer.target);
+        let shown = surface.input.cursor.get();
+        if held.1.is_some() || shown.is_some_and(|(_, color)| color.is_some()) {
+            if let Some(look) = cursor_to_set(always, shown, held) {
+                set_look(surface, look);
+            }
+            return;
+        }
+        let Some(hand) = cursor_to_set(always, shown, (Cursor::Grabbing, None)) else {
             return;
         };
         // A pressed style can close the hand before the pointer moves. An
@@ -792,8 +891,7 @@ fn set_cursor_at(surface: &Surface, root: &NshView, x: f32, y: f32, always: bool
             || (surface.input.js_block.get()
                 && pick(root, x, y).is_some_and(|hit| cursor_at(&hit.view) == Cursor::Grabbing))
         {
-            ns_cursor(cursor).set();
-            surface.input.cursor.set(Some(cursor));
+            set_look(surface, hand);
         }
         return;
     }
@@ -812,18 +910,17 @@ fn set_cursor_at(surface: &Surface, root: &NshView, x: f32, y: f32, always: bool
             // Over a thumb the mouse would grab (a press there drags it,
             // see `down`), the arrow, whatever the content's cursor.
             if on_thumb(surface, &hit.view, x, y) {
-                Cursor::Default
+                (Cursor::Default, None)
             } else if over_link(surface, &hit.view, x, y) {
-                Cursor::Pointer
+                (Cursor::Pointer, None)
             } else {
-                cursor_at(&hit.view)
+                look_at(&hit.view)
             }
         }
-        None => Cursor::Default,
+        None => (Cursor::Default, None),
     };
-    if let Some(cursor) = cursor_to_set(always, surface.input.cursor.get(), cursor) {
-        ns_cursor(cursor).set();
-        surface.input.cursor.set(Some(cursor));
+    if let Some(look) = cursor_to_set(always, surface.input.cursor.get(), cursor) {
+        set_look(surface, look);
     }
 }
 
@@ -839,7 +936,7 @@ fn on_thumb(surface: &Surface, view: &NshView, x: f32, y: f32) -> bool {
 /// The cursor to set where the app's is `cursor`, after this surface last
 /// set `set` (`None`: another may show, a hosted view's or another app's):
 /// none when it shows already, unless `always`.
-fn cursor_to_set(always: bool, set: Option<Cursor>, cursor: Cursor) -> Option<Cursor> {
+fn cursor_to_set<T: Copy + PartialEq>(always: bool, set: Option<T>, cursor: T) -> Option<T> {
     (always || set != Some(cursor)).then_some(cursor)
 }
 

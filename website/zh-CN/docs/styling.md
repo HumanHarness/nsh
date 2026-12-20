@@ -427,6 +427,7 @@ GPUI 目前不绘制 `maskImage`：带遮罩的视图会完整绘制，用遮罩
 - `visibility: "hidden"`（Rust 中为 `.invisible()`）：视图不绘制，但保留所占空间；与浏览器中一样，屏幕阅读器也会跳过它及其子树。用在 span（`Text` 里的 `Text`）上时，它让 span 的字符原地隐藏，复制时也会略过（[Text 元素](../elements/text.md#隐藏片段)）。`display: "none"`（`.hidden()`）则将它移出布局。
 - `zIndex`（`.z_index(n)`）：在兄弟视图中的顺序，也是原生的层叠顺序（值相同时保持稳定）。
 - `cursor`（`.cursor(..)`、`.cursor_pointer()`）：鼠标指针在视图上的形状，用于指针设备和桌面平台。
+- `cursorColor`（`.cursor_color(color)`）：用一种颜色填充该视图 `cursor` 设置的指针，用来表示拖动的作用：支持箭头（`"default"`）和各种 resize 箭头，适用于 macOS、Windows、Linux 和 web，其他形状保持系统外观。在桌面平台上，鼠标在视图上按住期间，设置、更改或移除它都会立即生效，无论指针在哪里；在浏览器中，指针取决于它下方的元素。`null`（默认值）为系统指针。
 
 ## 变换
 

@@ -443,12 +443,26 @@ fn make_icon(icon: &crate::image::MenuIcon, side: u32) -> Option<HICON> {
         menu_icon::tint(&mut pixels, template_color());
     }
     unpremultiply(&mut pixels);
+    icon_of(&pixels, (side, side), None)
+}
+
+/// An icon of straight-alpha BGRA `pixels`, `size` large, or with a
+/// `hot_spot` a cursor (an `HICON` too), which the caller destroys.
+pub(crate) fn icon_of(
+    pixels: &[u8],
+    size: (u32, u32),
+    hot_spot: Option<(u32, u32)>,
+) -> Option<HICON> {
+    let (width, height) = (size.0 as i32, size.1 as i32);
+    if pixels.len() != size.0 as usize * size.1 as usize * 4 {
+        return None;
+    }
     let info = BITMAPINFO {
         bmiHeader: BITMAPINFOHEADER {
             biSize: size_of::<BITMAPINFOHEADER>() as u32,
-            biWidth: side as i32,
+            biWidth: width,
             // Top-down, as the pixels are.
-            biHeight: -(side as i32),
+            biHeight: -height,
             biPlanes: 1,
             biBitCount: 32,
             biCompression: BI_RGB.0,
@@ -457,8 +471,8 @@ fn make_icon(icon: &crate::image::MenuIcon, side: u32) -> Option<HICON> {
         ..Default::default()
     };
     let mut bits = std::ptr::null_mut();
-    // SAFETY: the header describes a DIB section of `side` rows of `side`
-    // 32-bit pixels, which it allocates and `bits` points to; the bitmaps
+    // SAFETY: the header describes a DIB section of `height` rows of `width`
+    // 32-bit pixels, as many as `pixels` holds, which it allocates and `bits` points to; the bitmaps
     // are released once the icon has copied them.
     unsafe {
         let color = CreateDIBSection(None, &info, DIB_RGB_COLORS, &mut bits, None, 0).ok()?;
@@ -467,14 +481,15 @@ fn make_icon(icon: &crate::image::MenuIcon, side: u32) -> Option<HICON> {
             return None;
         }
         let out = std::slice::from_raw_parts_mut(bits.cast::<u8>(), pixels.len());
-        out.copy_from_slice(&pixels);
+        out.copy_from_slice(pixels);
         // A 32-bit color bitmap carries the alpha, so the mask stays empty.
-        let mask = CreateBitmap(side as i32, side as i32, 1, 1, None);
+        let mask = CreateBitmap(width, height, 1, 1, None);
         let icon = CreateIconIndirect(&ICONINFO {
-            fIcon: true.into(),
+            fIcon: hot_spot.is_none().into(),
+            xHotspot: hot_spot.map_or(0, |h| h.0),
+            yHotspot: hot_spot.map_or(0, |h| h.1),
             hbmMask: mask,
             hbmColor: color,
-            ..Default::default()
         });
         let _ = DeleteObject(HGDIOBJ(mask.0));
         let _ = DeleteObject(HGDIOBJ(color.0));

@@ -244,6 +244,20 @@ fn decode_svg(bytes: &[u8], longest: u32) -> Result<Picture, String> {
     })
 }
 
+/// A colored cursor's picture, a pixel a point: GDK scales a cursor's
+/// texture by the surface's scale.
+pub(crate) fn cursor_texture(art: &nsh_core::CursorArt) -> gdk::Texture {
+    let (width, height) = art.pixel_size(1.0);
+    gdk::MemoryTexture::new(
+        width as i32,
+        height as i32,
+        gdk::MemoryFormat::R8g8b8a8,
+        &glib::Bytes::from_owned(art.pixels(1.0)),
+        width as usize * 4,
+    )
+    .upcast()
+}
+
 /// The size `onLoad` and `Image.getSize` report: pixels, or an SVG's whole
 /// points.
 fn reported_size(natural: Natural) -> Size<DevicePixels> {

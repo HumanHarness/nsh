@@ -964,6 +964,9 @@ pub struct ViewStyle {
     pub hidden: bool,
     /// `cursor`.
     pub cursor: Cursor,
+    /// `cursorColor`: the fill of the view's own `cursor`
+    /// ([`Cursor::art`]).
+    pub cursor_color: Option<Color>,
     /// `transition*`: style changes animate.
     pub transition: Option<Transition>,
     /// `animation*`: a keyframe animation runs.
@@ -1555,6 +1558,7 @@ impl ViewStyle {
         outline: Outline::NONE,
         hidden: false,
         cursor: Cursor::Auto,
+        cursor_color: None,
         transition: None,
         animation: None,
         shows_label: false,
@@ -2349,6 +2353,7 @@ style_keys! {
     OutlineOffset = "outlineOffset": View "number" "Distance from the border edge (negative: inside).",
     Visibility = "visibility": View "\"visible\" | \"hidden\" | \"collapse\"" "Hidden views keep their space. On a nested text (a span), its characters keep their place, are not drawn, and are left out of copies and screen readers.",
     Cursor = "cursor": View "\"auto\" | \"default\" | \"context-menu\" | \"alias\" | \"copy\" | \"cell\" | \"pointer\" | \"text\" | \"vertical-text\" | \"wait\" | \"progress\" | \"help\" | \"crosshair\" | \"move\" | \"all-scroll\" | \"grab\" | \"grabbing\" | \"not-allowed\" | \"no-drop\" | \"zoom-in\" | \"zoom-out\" | \"col-resize\" | \"e-resize\" | \"w-resize\" | \"ew-resize\" | \"row-resize\" | \"n-resize\" | \"s-resize\" | \"ns-resize\" | \"ne-resize\" | \"nw-resize\" | \"se-resize\" | \"sw-resize\" | \"nesw-resize\" | \"nwse-resize\" | \"none\"" "The pointer over the view (pointers and desktops).",
+    CursorColor = "cursorColor": View "ColorValue" "Fills the pointer this view's `cursor` sets with a color: the arrow (`default`) and the resize arrows, drawn by NSH on macOS, Windows, Linux and the web; the other shapes keep the system's look. While the mouse is held down on the view, on desktops, a color set or removed shows at once wherever the pointer is. `null` (the default): the system's pointer.",
     TransitionProperty = "transitionProperty": View "string" "The properties that animate when they change (`\"opacity, transform\"`, `\"all\"`, `\"colors\"`, `\"filter\"`, `\"clip-path\"`, `\"mask-image\"`).",
     TransitionDuration = "transitionDuration": View "number | `${number}ms` | `${number}s`" "Milliseconds as a number, or `\"150ms\"` / `\"0.2s\"`.",
     TransitionDelay = "transitionDelay": View "number | `${number}ms` | `${number}s`",
@@ -3816,6 +3821,7 @@ impl StyleKey {
             | K::TintColor
             | K::AccentColor
             | K::GlassTintColor
+            | K::CursorColor
             | K::OutlineColor
             | K::Color
             | K::TextDecorationColor
@@ -4808,6 +4814,7 @@ impl Style {
             }
             (K::Visibility, V::Bool(v)) => self.view.hidden = *v,
             (K::Cursor, V::Cursor(v)) => self.view.cursor = *v,
+            (K::CursorColor, V::Color(c)) => self.view.cursor_color = *c,
             (K::TransitionProperty, V::TransitionProps(v)) => self.transition_mut().properties = *v,
             (K::TransitionDuration, V::Ms(ms)) => self.transition_mut().duration = ms.0,
             (K::TransitionDelay, V::Ms(ms)) => self.transition_mut().delay = ms.0,
@@ -6653,6 +6660,15 @@ mod tests {
             s.set("glassTintColor", StyleValue::Number(1.0)),
             Err(StyleError::InvalidValue)
         );
+    }
+
+    #[test]
+    fn cursor_color_parses_and_clears() {
+        let mut s = Style::default();
+        s.set("cursorColor", StyleValue::Str("#ff0000")).unwrap();
+        assert_eq!(s.view.cursor_color, Some(Color(0xff00_00ff)));
+        s.set("cursorColor", StyleValue::Null).unwrap();
+        assert_eq!(s.view.cursor_color, None);
     }
 
     #[test]

@@ -39,6 +39,8 @@ NSH_MASK_CORNERS_CHECK_ONLY=1 cargo test -p nsh-platform-macos --test native -- 
 NSH_NAVIGATION_UNMOUNT_CHECK_ONLY=1 cargo test -p nsh-platform-macos --test native -- --ignored
 # Nested hover/popover cursor tracking checks:
 NSH_HOVER_CURSOR_CHECK_ONLY=1 cargo test -p nsh-platform-macos --test native -- --ignored
+# A cursorColor set while the mouse is held shows wherever the mouse is (tests/native/drag_cursor.rs):
+NSH_DRAG_CURSOR_CHECK_ONLY=1 cargo test -p nsh-platform-macos --test native -- --ignored
 # Settled LayoutAnimation, transform transition and AnimatedValue hover repick checks:
 NSH_TRANSITION_HOVER_CHECK_ONLY=1 cargo test -p nsh-platform-macos --test native -- --ignored
 # A deleted view is forgotten by hover and gesture tracking (tests/native/deleted_tracking.rs, needs dev):

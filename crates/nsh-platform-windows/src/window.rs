@@ -2871,6 +2871,11 @@ fn update_cursor(surface: &Rc<Surface>, hwnd: HWND, scale: f32) {
 /// A style batch does not trigger `WM_SETCURSOR`: apply its cursor at the
 /// resting mouse, keeping other windows and non-client cursors intact.
 pub(crate) fn refresh_cursor(surface: &Rc<Surface>) {
+    // A held press keeps its colored cursor outside the window too.
+    if let Some(cursor) = crate::input::held_color(surface) {
+        set_cursor(cursor);
+        return;
+    }
     let mut p = POINT::default();
     // SAFETY: plain calls with a local out value.
     let hwnd = unsafe {
@@ -2937,6 +2942,13 @@ pub(crate) fn set_cursor(cursor: crate::input::Cursor) {
             unsafe { SetCursor(Some(HCURSOR(handle as *mut _))) };
             return;
         }
+        Cursor::Colored(shape, color) => {
+            if let Some(cursor) = colored_cursor(shape, color) {
+                // SAFETY: a cursor this thread made and keeps while it shows.
+                unsafe { SetCursor(Some(cursor)) };
+            }
+            return;
+        }
         Cursor::Arrow => IDC_ARROW,
         Cursor::Hand => IDC_HAND,
         Cursor::Text => IDC_IBEAM,
@@ -2957,6 +2969,53 @@ pub(crate) fn set_cursor(cursor: crate::input::Cursor) {
             SetCursor(Some(c));
         }
     }
+}
+
+/// `shape` filled with `color` ([`nsh_core::Cursor::art`]), as large next
+/// to the system's cursors as at 100%. The last few are kept, as a drag
+/// goes back and forth between its colors; the one shown is the newest
+/// made or one of them.
+fn colored_cursor(shape: nsh_core::Cursor, color: nsh_core::Color) -> Option<HCURSOR> {
+    const KEPT: usize = 8;
+    type Key = (nsh_core::Cursor, nsh_core::Color, i32);
+    thread_local! {
+        static DRAWN: RefCell<Vec<(Key, HCURSOR)>> = const { RefCell::new(Vec::new()) };
+    }
+    // SAFETY: a plain query.
+    let side = unsafe { GetSystemMetrics(SM_CXCURSOR) }.max(32);
+    let key = (shape, color, side);
+    DRAWN.with_borrow_mut(|drawn| {
+        if let Some(i) = drawn.iter().position(|(k, _)| *k == key) {
+            // The newest is the last to go.
+            let kept = drawn.remove(i);
+            drawn.push(kept);
+            return Some(kept.1);
+        }
+        let art = shape.art(color)?;
+        let scale = side as f32 / 32.0;
+        let (width, height) = art.pixel_size(scale);
+        let at = |v: u32| (v as f32 * scale).round() as u32;
+        let mut pixels = art.pixels(scale);
+        for px in pixels.as_chunks_mut::<4>().0 {
+            px.swap(0, 2);
+        }
+        let icon = crate::tray::icon_of(
+            &pixels,
+            (width, height),
+            Some((at(art.hot_spot.0), at(art.hot_spot.1))),
+        )?;
+        let cursor = HCURSOR(icon.0);
+        drawn.push((key, cursor));
+        if drawn.len() > KEPT {
+            let (_, old) = drawn.remove(0);
+            // SAFETY: made here, and neither shown nor kept any more once
+            // the caller sets `cursor`; a cursor in use is not destroyed.
+            unsafe {
+                let _ = DestroyCursor(old);
+            }
+        }
+        Some(cursor)
+    })
 }
 
 struct TickerShared {
