@@ -39,8 +39,8 @@ function browserGestures() {
   return { gestures, node, makeBoundary, caught };
 }
 
-const touch = (phase, path) => ({
-  phase, timestamp: 0,
+const touch = (phase, path, modifiers) => ({
+  phase, timestamp: 0, modifiers,
   points: [{
     identifier: 1, target: path[0], path, pageX: 0, pageY: 0,
     locationX: 0, locationY: 0, changed: true, timestamp: 0,
@@ -86,4 +86,18 @@ test("a handler that does not throw gets its event and its return value counts",
   assert.equal(received?.identifier, 1);
   assert.equal(becameResponder, true);
   assert.deepEqual(caught, []);
+});
+
+test("a responder event carries the keys held when the pointer went down", () => {
+  const { gestures, node } = browserGestures();
+  const target = node(1);
+  const held = { control: true, alt: false, shift: true, platform: false, altGraph: false };
+  let granted, moved;
+  gestures.set(target, "onStartShouldSetResponder", () => true);
+  gestures.set(target, "onResponderGrant", event => { granted = event.modifiers; });
+  gestures.set(target, "onResponderMove", event => { moved = event.modifiers; });
+  gestures.dispatch(touch("start", [1], held));
+  gestures.dispatch(touch("move", [1], held));
+  assert.deepEqual(granted, held);
+  assert.deepEqual(moved, held);
 });
