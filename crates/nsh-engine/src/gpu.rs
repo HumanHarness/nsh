@@ -280,6 +280,20 @@ struct Display {
     period: Duration,
 }
 
+/// Lag can shrink by several refreshes in one tick. Two successive
+/// frames can then target the same refresh, never an earlier one.
+/// Untimed ticks give no prediction and retain the view's last bound.
+fn presentation_target(
+    last: &mut Option<Instant>,
+    display: Option<Display>,
+    lag: Lag,
+) -> Option<Instant> {
+    let predicted = display?.shown_after(lag);
+    let target = predicted.max(last.unwrap_or(predicted));
+    *last = Some(target);
+    Some(target)
+}
+
 impl Display {
     /// When a frame asked for at this display frame reaches the screen,
     /// `lag` display frames on.
@@ -802,6 +816,7 @@ struct RenderView {
     shared: Arc<Shared>,
     renderer: Option<Box<dyn GpuRenderer>>,
     made: Instant,
+    last_target: Option<Instant>,
     pixels: (u32, u32),
     scale: f32,
     /// Something changed since its last frame.
@@ -1042,6 +1057,7 @@ fn apply(
                 shared,
                 renderer: None,
                 made: Instant::now(),
+                last_target: None,
                 pixels: (0, 0),
                 scale: 1.0,
                 dirty: true,
@@ -1256,8 +1272,8 @@ fn render(
         &mut encoder,
         &mut events,
     );
-    if let Some(display) = display {
-        parts = parts.shown_at(display.shown_after(lag));
+    if let Some(target) = presentation_target(&mut view.last_target, display, lag) {
+        parts = parts.shown_at(target);
     }
     // Android presents a window's texture once acquired: a frame there is
     // always drawn.
@@ -1405,6 +1421,30 @@ mod tests {
         assert_eq!(Lag::of(t + period, t, period), None);
         let display = Display { shown: t, period };
         assert_eq!(display.shown_after(Lag(2)), t + period * 2);
+    }
+
+    #[test]
+    fn shrinking_lag_does_not_reverse_presentation() {
+        let t = Instant::now();
+        let period = Duration::from_micros(6949);
+        let tick = |n: u32| {
+            Some(Display {
+                shown: t + period * n,
+                period,
+            })
+        };
+        let mut last = None;
+        assert_eq!(
+            presentation_target(&mut last, tick(0), Lag(3)),
+            Some(t + period * 3)
+        );
+        assert_eq!(presentation_target(&mut last, None, Lag(1)), None);
+        for n in 1..=3 {
+            assert_eq!(
+                presentation_target(&mut last, tick(n), Lag(1)),
+                Some(t + period * (n + 1).max(3))
+            );
+        }
     }
 
     /// Draws red, or keeps the frame on screen once `keep` is set; tells
