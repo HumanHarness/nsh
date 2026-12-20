@@ -239,6 +239,11 @@
   styles (its diagonals are double arrows); Windows and Android, which have only double arrows, their axis's.
   iPad and Mac Catalyst use UIKit's pointer effects. The terminal treats every horizontal or vertical resize
   cursor as a divider.
+- **`cursorColor`** fills the pointer its own view's `cursor` sets. No system draws colored pointers, so NSH draws them
+  from one set of outlines (`cursor_art.rs`: the arrow and the double arrows; `Cursor::art` is `None` for the rest,
+  which keep the system's look): an `NSCursor` image on AppKit, an `HCURSOR` on Windows, a texture on GTK, an SVG in
+  `cursor: url(..)` on the web. A held press keeps its pointer as the mouse leaves the view, so AppKit and Windows
+  follow the pressed view's color until the release (GTK's grab does); a browser shows the element's under the mouse.
 - **`pointerEvents`** (the style key and the `pointer-events-*` classes) inherits `none` as CSS's `pointer-events`;
   `box-none` and `box-only`, React Native's, apply to the view alone (the views in it inherit `auto`): a view that is
   `none` by its own value or the nearest one above mounts `box-none` when a view inside it that sets another value is a

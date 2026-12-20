@@ -517,6 +517,8 @@ element::tokens::Token::Number.0                                      # a design
 element::virtual_list::List::load_more_at_start_threshold(viewports)  # in viewport lengths (a ratio)
 element::virtual_list::List::load_more_threshold(viewports)  # in viewport lengths (a ratio)
 animation::animator::Animator::value ->                          # a generic animated value (any prop: opacity, a color channel, a length)
+cursor_art::CursorArt::pixel_size(scale)                         # pixels per point, a ratio
+cursor_art::CursorArt::pixels(scale)                             # pixels per point, a ratio
 scroll::ScrollState::sticky_shifts_with(value)                  # a generic animated value read from the graph (a sticky cell's offset)
 element::rows::Rows::column ->                                        # the app's data: numbers of any unit, which a component scales
 element::rows::Rows::from_columns(columns)                            # the app's data: numbers of any unit, which a component scales

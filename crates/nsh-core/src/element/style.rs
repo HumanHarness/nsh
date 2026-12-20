@@ -3241,6 +3241,18 @@ pub trait Styled: Sized {
         self
     }
 
+    /// Fills the pointer [`cursor`](Self::cursor) sets with a color
+    /// (`cursorColor`): the arrow and the resize arrows, on desktops and the
+    /// web. `None`: the system's pointer.
+    fn cursor_color(mut self, color: impl IntoReactive<Option<AdaptiveColor>>) -> Self {
+        self.style()
+            .bind_value(color, |s, color: Option<AdaptiveColor>| match color {
+                Some(color) => s.color(&[StyleKey::CursorColor], color),
+                None => s.value(StyleKey::CursorColor, PropertyValue::Color(None)),
+            });
+        self
+    }
+
     /// The pointing hand over the element: something to press (Tailwind's
     /// `cursor-pointer`).
     fn cursor_pointer(self) -> Self {

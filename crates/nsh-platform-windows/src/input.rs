@@ -273,6 +273,8 @@ pub(crate) enum Cursor {
     Progress,
     /// Help.
     Help,
+    /// A shape NSH draws in a color (`cursorColor`).
+    Colored(nsh_core::Cursor, nsh_core::Color),
     /// No cursor (`cursor: none`).
     Hidden,
     /// A cursor of the system's or a page's (an `HCURSOR`): a web view's.
@@ -340,6 +342,8 @@ pub(crate) struct Input {
     gestures: RefCell<FxHashMap<NodeId, (NshView, GestureValues)>>,
     /// The JS responder blocks native scrolling and pans.
     js_block: Cell<bool>,
+    /// The mouse press held now has shown a colored cursor ([`cursor`]).
+    colored_press: Cell<bool>,
     /// Where the mouse last was (root coordinates): keyboard scrolling
     /// goes to the scroll view under it.
     last: Cell<Option<(f32, f32)>>,
@@ -1129,7 +1133,13 @@ pub(crate) fn css_cursor(cursor: nsh_core::Cursor) -> Option<Cursor> {
 /// A view's own cursor: its style's, the I-beam over text fields and
 /// selectable text (a press target keeps the hand), or `None`.
 fn view_cursor(s: &ViewState) -> Option<Cursor> {
-    css_cursor(s.style.cursor).or_else(|| {
+    let own = || match s.style.cursor_color {
+        Some(color) if s.style.cursor.art(color).is_some() => {
+            Some(Cursor::Colored(s.style.cursor, color))
+        }
+        _ => css_cursor(s.style.cursor),
+    };
+    own().or_else(|| {
         (s.kind == ViewKind::Input || crate::text::selectable(s)).then_some(Cursor::Text)
     })
 }
@@ -1157,6 +1167,30 @@ fn over_link(view: &NshView, x: f32, y: f32) -> bool {
         .is_some_and(|link| has_press(link.events))
 }
 
+/// The cursor a held mouse press shows wherever the pointer is. A colored
+/// one tells what the drag does now: the pressed view's, and once the color
+/// goes the view's plain one, until the release. `None` while no press has
+/// shown a colored cursor.
+pub(crate) fn held_color(surface: &Surface) -> Option<Cursor> {
+    let target = surface
+        .input
+        .pointers
+        .borrow()
+        .iter()
+        .find(|p| !p.touch)
+        .map(|p| p.target.clone());
+    let colored = &surface.input.colored_press;
+    let Some(target) = target else {
+        colored.set(false);
+        return None;
+    };
+    let cursor = cursor_from(target);
+    if matches!(cursor, Cursor::Colored(..)) {
+        colored.set(true);
+    }
+    colored.get().then_some(cursor)
+}
+
 /// The cursor over `(x, y)` (root coordinates): the hosted item's there,
 /// else the innermost view's that has one.
 pub(crate) fn cursor(surface: &Rc<Surface>, x: f32, y: f32) -> Cursor {
@@ -1170,6 +1204,9 @@ pub(crate) fn cursor(surface: &Rc<Surface>, x: f32, y: f32) -> Cursor {
         .any(|p| !p.touch && matches!(p.mode, Mode::Thumb(..)))
     {
         return Cursor::Arrow;
+    }
+    if let Some(cursor) = held_color(surface) {
+        return cursor;
     }
     let Some(hit) = pick(&surface.input_root(), x, y, true) else {
         return Cursor::Arrow;
@@ -1196,7 +1233,12 @@ pub(crate) fn cursor(surface: &Rc<Surface>, x: f32, y: f32) -> Cursor {
     if over_link(&hit.view, x, y) {
         return Cursor::Hand;
     }
-    let mut view = Some(hit.view);
+    cursor_from(hit.view)
+}
+
+/// The cursor of the innermost view from `view` outwards that has one.
+fn cursor_from(view: NshView) -> Cursor {
+    let mut view = Some(view);
     while let Some(v) = view {
         if let Some(c) = view_cursor(&v.state()) {
             return c;

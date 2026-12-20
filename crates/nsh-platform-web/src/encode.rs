@@ -753,7 +753,25 @@ pub(crate) fn view_css(s: &ViewStyle) -> (String, Option<String>) {
     }
     let cursor = s.cursor.name();
     if cursor != "auto" {
-        let _ = write!(css, "cursor:{cursor};");
+        // The browser shows the named cursor where it cannot draw the colored one.
+        match s.cursor_color.and_then(|color| s.cursor.art(color)) {
+            Some(art) => {
+                let svg = art
+                    .svg()
+                    .replace('%', "%25")
+                    .replace('#', "%23")
+                    .replace('<', "%3c")
+                    .replace('>', "%3e");
+                let (x, y) = art.hot_spot;
+                let _ = write!(
+                    css,
+                    "cursor:url(\"data:image/svg+xml,{svg}\") {x} {y},{cursor};"
+                );
+            }
+            None => {
+                let _ = write!(css, "cursor:{cursor};");
+            }
+        }
     }
     let mut border_transition = String::new();
     if let Some(t) = &s.transition {

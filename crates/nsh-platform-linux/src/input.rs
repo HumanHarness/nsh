@@ -633,10 +633,26 @@ fn shows_ibeam_state(view: &NshView, s: &crate::view::ViewState) -> bool {
                 && !crate::selectable_view::cursor_above(view)))
 }
 
+/// The colored cursor `view`'s own style asks for (`cursorColor`).
+fn art_of(view: &NshView) -> Option<nsh_core::CursorArt> {
+    let s = view.state();
+    s.style.cursor.art(s.style.cursor_color?)
+}
+
 fn set_cursor(view: &NshView, over_link: bool) {
     let name = cursor_of(view, over_link);
-    let current = view.cursor().and_then(|c| c.name());
-    if current.as_deref() != name {
+    if let Some(art) = art_of(view) {
+        let texture = crate::image::cursor_texture(&art);
+        let fallback = name.and_then(|name| gdk::Cursor::from_name(name, None));
+        let (x, y) = art.hot_spot;
+        let cursor = gdk::Cursor::from_texture(&texture, x as i32, y as i32, fallback.as_ref());
+        view.set_cursor(Some(&cursor));
+        return;
+    }
+    // A colored cursor has no name: it is replaced whatever the name.
+    let current = view.cursor();
+    let named = current.as_ref().and_then(|c| c.name());
+    if named.as_deref() != name || (current.is_some() && named.is_none()) {
         view.set_cursor_from_name(name);
     }
 }

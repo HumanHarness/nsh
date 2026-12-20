@@ -66,6 +66,10 @@ function App() {
       <View testID="cursor-class-nwse" class="cursor-nwse-resize" />
       <View testID="cursor-class-nesw" class="cursor-nesw-resize" />
       <View
+        testID="cursor-colored"
+        style={{ cursor: "ew-resize", cursorColor: hideCursor() ? null : "#ff716c" }}
+      />
+      <View
         testID="cursor-dynamic"
         style={{ height: 4, cursor: hideCursor() ? "none" : "crosshair" }}
         onPress={() => hideCursor.set(!hideCursor())}

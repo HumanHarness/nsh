@@ -451,6 +451,7 @@ GPUI draws no `maskImage` yet: a masked view draws whole, so a fade made with a 
 - `visibility: "hidden"` (`.invisible()` in Rust): the view is not drawn but keeps its space, and screen readers skip it and its subtree, as in a browser. On a span (a `Text` inside a `Text`) it hides the span's characters in place, and copies leave them out too ([Text element](../elements/text.md#hidden-spans)). `display: "none"` (`.hidden()`) removes it from layout.
 - `zIndex` (`.z_index(n)`): the order among siblings, also the native stacking order (stable for equal values).
 - `cursor` (`.cursor(..)`, `.cursor_pointer()`): the pointer shape over the view, for pointers and desktops.
+- `cursorColor` (`.cursor_color(color)`): fills the pointer the view's `cursor` sets with a color, to say what a drag does: the arrow (`"default"`) and the resize arrows, on macOS, Windows, Linux and the web. The other shapes keep the system's look. On desktops, while the mouse is held down on the view, setting, changing or removing it shows at once wherever the pointer is; in a browser the pointer is that of the element under it. `null` (the default) is the system's pointer.
 
 ## Transforms
 

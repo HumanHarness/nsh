@@ -37,6 +37,8 @@ mod disabled_region_tab;
 #[cfg(target_os = "macos")]
 mod download_redirect;
 #[cfg(target_os = "macos")]
+mod drag_cursor;
+#[cfg(target_os = "macos")]
 mod embedded_scroll;
 #[cfg(target_os = "macos")]
 mod file_panels;
@@ -325,6 +327,8 @@ fn main() {
                 input_press::run();
             } else if std::env::var_os("NSH_SCROLL_THUMB_PRESS_CHECK_ONLY").is_some() {
                 scroll_thumb_press::run();
+            } else if std::env::var_os("NSH_DRAG_CURSOR_CHECK_ONLY").is_some() {
+                drag_cursor::run();
             } else if std::env::var_os("NSH_SCROLL_THUMB_CURSOR_CHECK_ONLY").is_some() {
                 scroll_thumb_cursor::run();
             } else if std::env::var_os("NSH_SCROLLBAR_PINNING_CHECK_ONLY").is_some() {
@@ -520,6 +524,7 @@ fn main() {
                 input_press::run();
                 scroll_thumb_press::run();
                 scroll_thumb_cursor::run();
+                drag_cursor::run();
                 scrollbar_pinning::run();
                 removed_focus::run();
                 blur_focus::run();
