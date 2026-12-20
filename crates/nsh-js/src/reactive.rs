@@ -203,6 +203,22 @@ unsafe impl r::Host for Js {
         self.free(f);
     }
 
+    fn site(self) -> Option<String> {
+        // SAFETY: a new error object and its stack string, freed here.
+        unsafe {
+            let error = qjs::JS_NewError(self.0);
+            let stack = qjs::JS_GetPropertyStr(self.0, error, c"stack".as_ptr());
+            let p = qjs::JS_ToCString(self.0, stack);
+            let out = (!p.is_null()).then(|| std::ffi::CStr::from_ptr(p).to_string_lossy().into_owned());
+            if !p.is_null() {
+                qjs::JS_FreeCString(self.0, p);
+            }
+            qjs::JS_FreeValue(self.0, stack);
+            qjs::JS_FreeValue(self.0, error);
+            out
+        }
+    }
+
     fn runaway(self) {
         let message = c"potential infinite loop: an effect keeps changing what it reads";
         // SAFETY: a new error object; a short borrow of the graph.

@@ -166,6 +166,10 @@ pub unsafe trait Host: Copy + 'static {
     /// A flush ran away (an effect keeps changing what it reads): keep the
     /// error to report.
     fn runaway(self);
+    /// Debug builds: where the running code is (a JS stack), for warnings.
+    fn site(self) -> Option<String> {
+        None
+    }
 }
 
 /// A context frame set by a provider, and the frame it shadows.
@@ -1490,7 +1494,10 @@ fn changed<H: Host>(h: H, id: u32, next: &H::Value) -> bool {
 pub fn write<H: Host>(h: H, id: u32, next: H::Value) {
     #[cfg(debug_assertions)]
     warn_write(h, id);
-    if !changed(h, id, &next) {
+    let ch = changed(h, id, &next);
+    #[cfg(debug_assertions)]
+    probe_write(h, ch);
+    if !ch {
         h.free(next);
         return;
     }
@@ -1839,8 +1846,41 @@ fn warn_write<H: Host>(h: H, id: u32) {
         "a signal was written in {place}: it makes the graph run again from inside a run. \
          For a value that follows another use `computed` or `linked_signal` (TS: \
          `linkedSignal`); for a reaction to an event write it in the listener \
-         (reported in debug builds only)"
+         (reported in debug builds only){}",
+        h.site().map(|s| format!("\n{s}")).unwrap_or_default()
     );
+}
+
+#[cfg(debug_assertions)]
+fn probe_write<H: Host>(h: H, changed: bool) {
+    let Ok(path) = std::env::var("NSH_PROBE_WRITES") else { return };
+    let graph = g(h);
+    let in_effect = graph
+        .slot(graph.listener)
+        .is_some_and(|n| matches!(n.kind, Kind::Effect | Kind::UserEffect));
+    let in_body = graph.listener == NONE && !graph.bodies.is_empty();
+    if !in_effect && !in_body {
+        return;
+    }
+    let mut site = h.site().unwrap_or_default().replace('\n', " ;");
+    if !site.contains("bundle.js") {
+        let bt = std::backtrace::Backtrace::force_capture().to_string();
+        let mut picked = Vec::new();
+        for line in bt.lines() {
+            let t = line.trim();
+            if let Some(rest) = t.split_once(": ").map(|x| x.1) {
+                if (rest.starts_with("nsh_") || rest.starts_with("<nsh_")) && !rest.contains("reactive::") && !rest.contains("probe_write") {
+                    picked.push(rest.to_string());
+                    if picked.len() >= 6 { break; }
+                }
+            }
+        }
+        site = format!("RUST {} ;{}", picked.join(" ; "), site);
+    }
+    use std::io::Write;
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
+        let _ = writeln!(f, "{}\t{}\t{}", if in_effect { "effect" } else { "body" }, changed as u8, site);
+    }
 }
 
 /// Runs `f` as one batch: its writes apply together at the end.
