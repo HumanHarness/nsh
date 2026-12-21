@@ -23,6 +23,15 @@
 //! the next tick. The renderer's events come back with
 //! [`GpuViews::take_events`].
 //!
+//! A backend that knows its display's timing tells it before each tick
+//! ([`GpuViews::set_display`]): when what the tick shows reaches the screen,
+//! and the refresh period. Each frame collected says how many display
+//! frames it took from the tick that asked for it to the tick that showed
+//! it, and the frames asked after it are told when they will be on screen
+//! by that count (`GpuFrame::shown_at`), so a renderer playing on a clock
+//! draws what is due then. A renderer that keeps the frame on screen
+//! (`GpuFrame::keep`) submits nothing and shows nothing new.
+//!
 //! On Android the frames are presented to an `ANativeWindow` of a
 //! `TextureView` the backend gives each view ([`GpuViews::show_on_window`]),
 //! never read back: a view renders only while it has one, the render thread
@@ -225,6 +234,72 @@ impl Shared {
 struct SharedFrames {
     target: FrameTarget,
     presentation: Presentation,
+    /// When the display frame of the tick that asked for the newest frame
+    /// submitted reaches the screen (none: the tick had no display timing).
+    asked: Option<Instant>,
+    /// Display frames between the tick that asks for a frame and the tick
+    /// that shows it, as the last frame collected took ([`Lag`]).
+    lag: Lag,
+}
+
+/// Display frames between the tick that asks for a frame and the tick that
+/// shows it: the render thread renders after the tick asking, and the
+/// frame is collected by a later one once the GPU is done (one, unless the
+/// GPU or the renderer took longer).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Lag(u32);
+
+impl Default for Lag {
+    fn default() -> Self {
+        Self(1)
+    }
+}
+
+/// The most display frames [`Lag`] counts: a frame shown later than that
+/// was held up (a stall), not a sign of how long the next will take.
+const MAX_LAG: u32 = 4;
+
+impl Lag {
+    /// The lag of a frame asked by a tick whose display frame reaches the
+    /// screen at `asked` and shown by one whose reaches it at `shown`.
+    fn of(asked: Instant, shown: Instant, period: Duration) -> Option<Self> {
+        if period.is_zero() {
+            return None;
+        }
+        let frames = shown.checked_duration_since(asked)?.as_secs_f64() / period.as_secs_f64();
+        let frames = frames.round() as u32;
+        (frames <= MAX_LAG).then_some(Self(frames))
+    }
+}
+
+/// A display frame, as the backend tells it ([`GpuViews::set_display`]):
+/// when what a tick shows reaches the screen, and the refresh period.
+#[derive(Clone, Copy, Debug)]
+struct Display {
+    shown: Instant,
+    period: Duration,
+}
+
+/// Lag can shrink by several refreshes in one tick. Two successive
+/// frames can then target the same refresh, never an earlier one.
+/// Untimed ticks give no prediction and retain the view's last bound.
+fn presentation_target(
+    last: &mut Option<Instant>,
+    display: Option<Display>,
+    lag: Lag,
+) -> Option<Instant> {
+    let predicted = display?.shown_after(lag);
+    let target = predicted.max(last.unwrap_or(predicted));
+    *last = Some(target);
+    Some(target)
+}
+
+impl Display {
+    /// When a frame asked for at this display frame reaches the screen,
+    /// `lag` display frames on.
+    fn shown_after(&self, lag: Lag) -> Instant {
+        self.shown + self.period * lag.0
+    }
 }
 
 /// What the platform last received, independent of the render target's
@@ -250,7 +325,10 @@ enum Command {
     #[cfg(target_os = "android")]
     Window(NodeId, Option<Window>),
     Remove(NodeId),
-    Frame,
+    /// Render the views due, asked at a display frame (none: the backend
+    /// does not tell its timing, or the tick was not on the display's
+    /// clock).
+    Frame(Option<Display>),
 }
 
 /// Android: a view's `ANativeWindow` and what keeps it alive
@@ -358,6 +436,8 @@ pub struct GpuViews {
     outbox: Arc<Mutex<Outbox>>,
     wake: Arc<Mutex<Option<Wake>>>,
     vulkan_guard: Option<Arc<crate::vulkan_guard::VulkanGuard>>,
+    /// The display frame of the next tick ([`Self::set_display`]).
+    display: Option<Display>,
 }
 
 impl GpuViews {
@@ -379,6 +459,7 @@ impl GpuViews {
             outbox: Default::default(),
             wake: Default::default(),
             vulkan_guard,
+            display: None,
         }
     }
 
@@ -555,10 +636,21 @@ impl GpuViews {
             .any(|v| v.due() && v.shared.hidden.load(Ordering::Acquire))
     }
 
+    /// The next [`Self::tick`] is on the display's clock: what it shows
+    /// reaches the screen at `shown`, and the display refreshes every
+    /// `period`. Frames collected then measure how long frames take to be
+    /// shown, and frames asked then are told when they will be
+    /// (`GpuFrame::shown_at`). A tick without it (off the display's clock,
+    /// or a backend that cannot tell) measures nothing and tells nothing.
+    pub fn set_display(&mut self, shown: Instant, period: Duration) {
+        self.display = Some(Display { shown, period });
+    }
+
     /// Asks the render thread for the frames due, and collects the frames
     /// done: the views whose displayed frame changed, which the backend
     /// draws again (`f(id)`).
     pub fn tick(&mut self, mut f: impl FnMut(NodeId)) {
+        let display = self.display.take();
         // Collect first: a collected frame frees its read-back buffer, so the
         // frame asked for below has one to render into instead of being
         // skipped while the GPU is only one frame ahead.
@@ -572,6 +664,12 @@ impl GpuViews {
                     };
                     if has_area(view.pixels) && frames.target.collect() {
                         frames.presentation = Presentation::Frame;
+                        // How many display frames this one took to be shown.
+                        if let (Some(asked), Some(display)) = (frames.asked, display)
+                            && let Some(lag) = Lag::of(asked, display.shown, display.period)
+                        {
+                            frames.lag = lag;
+                        }
                         true
                     } else if frames.presentation == Presentation::ClearPending {
                         frames.presentation = Presentation::Empty;
@@ -591,7 +689,7 @@ impl GpuViews {
             asked = true;
         }
         if asked {
-            self.send(Command::Frame);
+            self.send(Command::Frame(display));
         }
     }
 
@@ -718,6 +816,7 @@ struct RenderView {
     shared: Arc<Shared>,
     renderer: Option<Box<dyn GpuRenderer>>,
     made: Instant,
+    last_target: Option<Instant>,
     pixels: (u32, u32),
     scale: f32,
     /// Something changed since its last frame.
@@ -884,9 +983,16 @@ fn run(
             }
         },
     ) {
-        // Everything queued meanwhile, then one round of frames.
+        // Everything queued meanwhile, then one round of frames, at the
+        // newest display frame asked.
         let mut frame = false;
+        let mut display = None;
         for command in std::iter::once(first).chain(rx.try_iter()) {
+            if let Command::Frame(at) = command {
+                frame = true;
+                display = at;
+                continue;
+            }
             frame |= apply(&mut views, device, command, wake);
         }
         let Some(device) = device else {
@@ -902,7 +1008,7 @@ fn run(
         let mut events = Vec::new();
         let mut ready = false;
         for (&id, view) in &mut views {
-            ready |= render(device, format, view, &pending_gpu_done, |e| {
+            ready |= render(device, format, view, display, &pending_gpu_done, |e| {
                 events.push((id, e.name, e.data))
             });
         }
@@ -951,6 +1057,7 @@ fn apply(
                 shared,
                 renderer: None,
                 made: Instant::now(),
+                last_target: None,
                 pixels: (0, 0),
                 scale: 1.0,
                 dirty: true,
@@ -1029,7 +1136,7 @@ fn apply(
                 view.shared.waker_gen.fetch_add(1, Ordering::AcqRel);
             }
         }
-        Command::Frame => return true,
+        Command::Frame(_) => return true,
     }
     false
 }
@@ -1076,6 +1183,7 @@ fn render(
     device: &Device,
     format: PixelFormat,
     view: &mut RenderView,
+    display: Option<Display>,
     pending_gpu_done: &Arc<AtomicUsize>,
     mut emit: impl FnMut(GpuEvent),
 ) -> bool {
@@ -1129,8 +1237,9 @@ fn render(
     }
     // A destination, the lock let go while the renderer encodes: the main
     // thread only collects frames done and shows them meanwhile.
-    let (destination, target, target_format) = {
+    let (destination, target, target_format, lag) = {
         let mut shared = view.shared.frames();
+        let lag = shared.lag;
         let frames = &mut shared.target;
         let Some(target_format) = frames.surface_format(&device.device, format, width, height)
         else {
@@ -1139,7 +1248,12 @@ fn render(
         let Some(destination) = frames.destination(&device.device, format, width, height) else {
             return false;
         };
-        (destination, frames.view(destination).clone(), target_format)
+        (
+            destination,
+            frames.view(destination).clone(),
+            target_format,
+            lag,
+        )
     };
     let mut encoder = device
         .device
@@ -1147,7 +1261,7 @@ fn render(
             label: Some("nsh GPU view"),
         });
     let mut events = Vec::new();
-    let mut gpu_frame = GpuFrame::new(GpuFrameParts::new(
+    let mut parts = GpuFrameParts::new(
         &device.device,
         &device.queue,
         &target,
@@ -1157,15 +1271,30 @@ fn render(
         view.made.elapsed(),
         &mut encoder,
         &mut events,
-    ));
+    );
+    if let Some(target) = presentation_target(&mut view.last_target, display, lag) {
+        parts = parts.shown_at(target);
+    }
+    // Android presents a window's texture once acquired: a frame there is
+    // always drawn.
+    #[cfg(not(target_os = "android"))]
+    {
+        parts = parts.keepable();
+    }
+    let mut gpu_frame = GpuFrame::new(parts);
     renderer.render(&mut gpu_frame);
     let on_gpu_done = gpu_frame.take_on_gpu_done();
-    view.shared
-        .frames()
-        .target
-        .submit(&device.queue, destination, encoder);
-    if let Some(guard) = &device.vulkan_guard {
-        guard.note_frame_succeeded();
+    let kept = gpu_frame.kept();
+    // Kept: the frame on screen stays, nothing is submitted, and there is
+    // no new frame to collect.
+    if !kept {
+        let mut shared = view.shared.frames();
+        shared.asked = display.map(|d| d.shown);
+        shared.target.submit(&device.queue, destination, encoder);
+        drop(shared);
+        if let Some(guard) = &device.vulkan_guard {
+            guard.note_frame_succeeded();
+        }
     }
     if !on_gpu_done.is_empty() {
         pending_gpu_done.fetch_add(1, Ordering::AcqRel);
@@ -1182,7 +1311,7 @@ fn render(
     }
     view.dirty = false;
     view.update_due();
-    true
+    !kept
 }
 
 #[cfg(test)]
@@ -1275,6 +1404,149 @@ mod tests {
             std::thread::sleep(Duration::from_millis(2));
         }
         panic!("no GPU view frame within five seconds");
+    }
+
+    /// A frame asked at one display frame and shown at the next took one;
+    /// one shown two later took two; a stall counts nothing.
+    #[test]
+    fn a_frames_lag_is_the_display_frames_it_took_to_be_shown() {
+        let t = Instant::now();
+        let period = Duration::from_micros(16_667);
+        assert_eq!(Lag::of(t, t + period, period), Some(Lag(1)));
+        assert_eq!(
+            Lag::of(t, t + period * 2 + Duration::from_millis(2), period),
+            Some(Lag(2))
+        );
+        assert_eq!(Lag::of(t, t + period * 9, period), None);
+        assert_eq!(Lag::of(t + period, t, period), None);
+        let display = Display { shown: t, period };
+        assert_eq!(display.shown_after(Lag(2)), t + period * 2);
+    }
+
+    #[test]
+    fn shrinking_lag_does_not_reverse_presentation() {
+        let t = Instant::now();
+        let period = Duration::from_micros(6949);
+        let tick = |n: u32| {
+            Some(Display {
+                shown: t + period * n,
+                period,
+            })
+        };
+        let mut last = None;
+        assert_eq!(
+            presentation_target(&mut last, tick(0), Lag(3)),
+            Some(t + period * 3)
+        );
+        assert_eq!(presentation_target(&mut last, None, Lag(1)), None);
+        for n in 1..=3 {
+            assert_eq!(
+                presentation_target(&mut last, tick(n), Lag(1)),
+                Some(t + period * (n + 1).max(3))
+            );
+        }
+    }
+
+    /// Draws red, or keeps the frame on screen once `keep` is set; tells
+    /// when each frame it drew was to be shown.
+    struct Keeper {
+        keep: bool,
+        shown: Arc<Mutex<Vec<Option<Instant>>>>,
+    }
+
+    impl GpuRenderer for Keeper {
+        fn set_prop(&mut self, name: &str, value: Option<&JsonValue>) {
+            if name == "keep" {
+                self.keep = value.and_then(JsonValue::as_bool).unwrap_or(false);
+            }
+        }
+
+        fn render(&mut self, frame: &mut GpuFrame<'_>) {
+            if self.keep && frame.keep() {
+                return;
+            }
+            self.shown.lock().unwrap().push(frame.shown_at());
+            let target = frame.target().clone();
+            let _pass = frame
+                .encoder()
+                .begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: None,
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: &target,
+                        depth_slice: None,
+                        resolve_target: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(wgpu::Color::RED),
+                            store: wgpu::StoreOp::Store,
+                        },
+                    })],
+                    depth_stencil_attachment: None,
+                    timestamp_writes: None,
+                    occlusion_query_set: None,
+                    multiview_mask: None,
+                });
+        }
+    }
+
+    /// A frame asked at a display frame is told when it will be shown (one
+    /// display frame on, then as many as frames took to be shown); a frame
+    /// kept submits nothing, and the frame shown stays.
+    #[test]
+    fn a_frame_is_told_when_it_is_shown_and_a_kept_one_shows_nothing_new() {
+        let shown = Arc::new(Mutex::new(Vec::new()));
+        let told = shown.clone();
+        let mut views = GpuViews::new(PixelFormat::Rgba);
+        views.set(
+            1,
+            Some(nsh_gpu::renderer_source(move || Keeper {
+                keep: false,
+                shown: told.clone(),
+            })),
+        );
+        views.set_size(1, size(px(2.0), px(2.0)), 1.0);
+        let period = Duration::from_millis(16);
+        let t0 = Instant::now() + Duration::from_secs(1);
+        views.set_display(t0, period);
+        views.tick(|_| {});
+        // Collected two display frames on.
+        let start = Instant::now();
+        loop {
+            if views
+                .worker
+                .as_ref()
+                .and_then(|w| w.device.get())
+                .is_some_and(Option::is_none)
+            {
+                return; // No GPU here.
+            }
+            if views.with_frame(1, |f| f.width).unwrap_or(0) > 0 {
+                break;
+            }
+            views.set_display(t0 + period * 2, period);
+            let mut new = false;
+            views.tick(|id| new |= id == 1);
+            if new {
+                break;
+            }
+            assert!(start.elapsed() < Duration::from_secs(5), "no frame");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert_eq!(shown.lock().unwrap().first(), Some(&Some(t0 + period)));
+        assert_eq!(views.views[&1].shared.frames().lag, Lag(2));
+        // Kept: asked again, nothing comes back, and red stays shown.
+        views.set_props(1, &[("keep".into(), Some(JsonValue::from(true)))]);
+        let before = shown.lock().unwrap().len();
+        views.set_display(t0 + period * 3, period);
+        views.tick(|_| {});
+        std::thread::sleep(Duration::from_millis(50));
+        let mut new = false;
+        views.tick(|id| new |= id == 1);
+        assert!(!new);
+        assert_eq!(shown.lock().unwrap().len(), before);
+        let first = views.with_frame(1, |f| {
+            f.rows().flatten().copied().take(4).collect::<Vec<_>>()
+        });
+        assert_eq!(first.as_deref(), Some(&[255, 0, 0, 255][..]));
     }
 
     #[test]
@@ -1979,8 +2251,8 @@ mod tests {
         // Once drained, no further polls should happen while idle.
         std::thread::sleep(Duration::from_millis(20));
         assert_eq!(polls.load(Ordering::Acquire), 120);
-        tx.send(Command::Frame).unwrap();
-        assert!(matches!(worker.join().unwrap(), Some(Command::Frame)));
+        tx.send(Command::Frame(None)).unwrap();
+        assert!(matches!(worker.join().unwrap(), Some(Command::Frame(None))));
 
         // 2. Device lost while a callback is still pending: polling stops
         // immediately instead of spinning forever.
