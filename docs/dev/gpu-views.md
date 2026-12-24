@@ -11,7 +11,7 @@ handle) and `crates/nsh-engine/src/gpu.rs` (the runtime) are the reference; this
 
 - **`nsh-gpu`** is what an app's crate depends on: the `GpuRenderer` trait (`prepare`, `set_prop`,
   `set_animated_number` / `set_animated_color`, `animating`, `render`), `GpuContext` (device, queue, cloneable
-  `GpuWaker` via `waker()`), `GpuFrame` (device, queue, target view, format, pixel size, scale, time, `shown_at`,
+  `GpuWaker` via `waker()`), `GpuFrame` (device, queue, target view, format, pixel size, scale, time, `shown_at`, `refresh_period`,
   `keep`, encoder, `emit`, `on_gpu_done`), and the registration: `GpuRegistry::gpu_renderer(name, make)` on a UI
   set's `Registry` (from its `#[native_module]` function), `GpuViewExt::renderer(make)` on a Rust `gpu_view()`. It
   re-exports `wgpu` so the app's code and NSH's runtime use one version.
@@ -52,14 +52,18 @@ handle) and `crates/nsh-engine/src/gpu.rs` (the runtime) are the reference; this
   screen, and the refresh period. The tick sends it with `Command::Frame`; each frame submitted records the display
   frame it was asked at (`SharedFrames::asked`), and the tick that collects it counts the display frames between
   (`Lag`, at most `MAX_LAG`, else a stall that says nothing of the next frame). A frame is told `shown + lag ×
-  period`. Ticks off the display clock (a wake-up's `ready`, a deadline's frame) set nothing: their frames are told
+  period`, and `period` itself (`GpuFrame::refresh_period`): a renderer playing at a rate of its own draws the picture due in
+  the middle of the refresh, which a prediction a little off does not change. Ticks off the display clock (a wake-up's `ready`, a deadline's frame) set nothing: their frames are told
   `None` and measure nothing.
   - **macOS**: the display link's `targetTimestamp` (`Surface::display_target`, converted from `CACurrentMediaTime`
     to `Instant`); a frame asked at one display frame is collected at the next, so the lag is 1.
   - **Windows**: `DwmGetCompositionTimingInfo`: the vertical blank after now (the window's swap chain presents with
     `Present(1)`) plus one refresh for the compositor, converted from QPC to `Instant`. A prediction: nothing reports
     when the compositor actually showed the frame.
-  - **Linux, iOS, Android, web**: not told yet (`None`).
+  - **Linux**: the frame clock's `current_timings`: GDK's predicted presentation time, converted from GLib's monotonic
+    clock to `Instant`, with `refresh_info`'s interval. `None` until the compositor reported a frame's time, and where
+    nothing reports it (Xvfb).
+  - **iOS, Android, web**: not told yet (`None`).
 - **Kept frames** (`GpuFrame::keep`): a renderer that animates to play something at its own rate (a film at 24 or 30
   fps on a 60 or 120 Hz display) keeps the frame on screen at a display frame that would show the same picture.
   Nothing is submitted, `SharedFrames::asked` is left as it was, and the tick collects nothing new, so a kept frame
