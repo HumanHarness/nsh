@@ -13,6 +13,9 @@
 //! no shell to wait with: the program starts at once with
 //! [`WAIT_FOR_ENV`] naming this process, and the runner of the new one waits
 //! for it ([`wait_for_pid`]) before it opens its window.
+//!
+//! A Linux app running from an AppImage starts as the AppImage's file: the
+//! executable's own path is in a directory that goes with this process.
 
 use std::{
     ffi::OsString,
@@ -32,7 +35,7 @@ static PROGRAM: Mutex<Option<PathBuf>> = Mutex::new(None);
 /// deleted: Linux then reports `<old path> (deleted)` and macOS the moved
 /// bundle, and starting either would fail or run what is gone.
 pub fn remember_program() {
-    if let Ok(exe) = std::env::current_exe() {
+    if let Ok(exe) = running_program() {
         *PROGRAM.lock().unwrap_or_else(|e| e.into_inner()) = Some(exe);
     }
 }
@@ -52,13 +55,36 @@ pub(crate) fn set_program(path: PathBuf) {
 }
 
 /// The program the app runs from: the one [`remember_program`] took before
-/// something replaced the app on disk, else this process' executable. What
+/// something replaced the app on disk, else this process' executable, or the AppImage
+/// it runs from. What
 /// a restart starts, and what the desktops' login items start at login.
 pub fn program_path() -> io::Result<PathBuf> {
     match PROGRAM.lock().unwrap_or_else(|e| e.into_inner()).clone() {
         Some(exe) => Ok(exe),
-        None => std::env::current_exe(),
+        None => running_program(),
     }
+}
+
+/// The file the user starts this process from: its executable, or the
+/// AppImage holding it.
+fn running_program() -> io::Result<PathBuf> {
+    let exe = std::env::current_exe()?;
+    if cfg!(all(target_os = "linux", not(target_env = "ohos")))
+        && let (Some(mounted), Some(image)) =
+            (std::env::var_os("APPDIR"), std::env::var_os("APPIMAGE"))
+        && let Some(image) = appimage(&exe, Path::new(&mounted), Path::new(&image))
+    {
+        return Ok(image);
+    }
+    Ok(exe)
+}
+
+/// `image` (`$APPIMAGE`) when `exe` is in the directory its runtime mounted
+/// (`$APPDIR`): a program an AppImage merely started inherits both.
+/// `nsh_updater::install` tells an AppImage the same way.
+fn appimage(exe: &Path, mounted: &Path, image: &Path) -> Option<PathBuf> {
+    (mounted.is_absolute() && exe.starts_with(mounted) && image.is_absolute())
+        .then(|| image.to_owned())
 }
 
 /// What runs once the app's run has ended ([`run_at_exit`]): an update
@@ -204,6 +230,20 @@ pub fn wait_for_pid() -> Option<u32> {
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_app_in_an_appimage_starts_as_its_file() {
+        let (mounted, image) = (
+            Path::new("/tmp/.mount_App"),
+            Path::new("/home/me/App.AppImage"),
+        );
+        let of = |exe: &str| appimage(Path::new(exe), mounted, image);
+        assert_eq!(
+            of("/tmp/.mount_App/usr/lib/app/App").as_deref(),
+            Some(image)
+        );
+        assert_eq!(of("/opt/other/Other"), None);
+    }
 
     #[test]
     fn a_remembered_program_is_started_again() {

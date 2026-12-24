@@ -760,6 +760,15 @@ mod native {
                         .into(),
                 ),
             };
+            #[cfg_attr(
+                not(any(
+                    all(target_os = "linux", not(target_env = "ohos")),
+                    target_os = "macos",
+                    windows
+                )),
+                allow(unused_mut)
+            )]
+            let mut platform = nsh_updater::platform();
             #[cfg(any(
                 all(target_os = "linux", not(target_env = "ohos")),
                 target_os = "macos",
@@ -770,6 +779,7 @@ mod native {
             {
                 // Windows leftovers also need removal when no newer update exists.
                 installation.remove_leftovers();
+                platform = installation.platform();
             }
             let manifest = get_all(&*worker, &config.manifest_url())?;
             let signature = match config.signature_url() {
@@ -777,7 +787,7 @@ mod native {
                 None => None,
             };
             let available = config
-                .check(&manifest, signature.as_deref(), &nsh_updater::platform())
+                .check(&manifest, signature.as_deref(), &platform)
                 .map_err(|e| e.to_string())?;
             let running = worker.running_package();
             Ok(available.map(|mut available| {

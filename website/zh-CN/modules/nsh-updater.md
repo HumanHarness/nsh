@@ -140,7 +140,7 @@ function installAndRestart(): Promise<void>;
 
 把下载好的压缩包解压到应用旁边，校验新应用（是一个可运行的应用，macOS 上还有代码签名；id 和名称可以改变），替换进去，然后像 `Application.restart()` 一样重启应用：当前进程像用户退出时那样退出，进程结束后新版本启动。Promise 只在失败时才会结束，失败时已安装的应用保持原样：没有下载过更新或应用无法替换时 reject。
 
-Linux 和 macOS 上整个目录或 `.app` 一起替换，保留用户给它起的名字；Windows 上逐个文件替换，有一个失败就全部恢复。
+Linux 和 macOS 上整个目录或 `.app` 一起替换，保留用户给它起的名字，AppImage 同样由新的 AppImage 替换；Windows 上逐个文件替换，有一个失败就全部恢复。
 
 ## installOnQuit
 

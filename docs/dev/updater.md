@@ -123,6 +123,13 @@ packages' are removed at launch). `runningPackage()` is `Bundle::package`. `shel
   absolute URLs under the release's own `releases/download/<tag>/` (`nsh update-manifest --base-url`, which warns
   without it). The runtime does not chase redirects to find that base itself: it would need the host to report them,
   a second transport contract next to `UpdaterHost::get` and `set_updater_transport`.
+- **An AppImage is a platform of its own** in the manifest, `linux-x86_64-appimage` (`Installation::platform`): it is one
+  file, read-only while it runs, that only another AppImage can replace, and a release may have both it and the
+  `.tar.gz`. An app is one when its executable is under `$APPDIR` and `$APPIMAGE` is a file; a program an AppImage
+  merely started inherits both variables but is not under the first. The new file is copied beside the old one, checked
+  for the AppImage mark and renamed over it; the running one keeps its open file. No patches: its files are compressed
+  as a whole. `nsh_core::restart::program_path` is the AppImage's file too, for the restart, the login item and the URL
+  handlers, since the mounted directory goes with the process.
 - **Swapping.** Linux renames the whole directory, which keeps a user's own name for it. macOS keeps the `.app`
   directory and swaps its `Contents` (`swap_entries` at the bundle's top level), so the bundle stays the same file: a
   new directory at the same path left a pinned Dock tile bound to the old one, and the restarted app showed as a second
