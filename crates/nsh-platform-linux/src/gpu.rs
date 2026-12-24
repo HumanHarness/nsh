@@ -7,7 +7,9 @@
 //! callback on the root asks for the frames due on every frame of the
 //! clock, at each view's size and the surface's scale, and collects the
 //! frames read back: each becomes a `GdkMemoryTexture` its view draws,
-//! clipped to its rounded box as a background is ([`draw`]). A view out of
+//! clipped to its rounded box as a background is ([`draw`]). The clock says
+//! when a frame reaches the screen ([`display_target`]), so a renderer that
+//! plays on a clock draws what is due then. A view out of
 //! sight (outside a clipping ancestor or the window) renders nothing until
 //! it comes into sight again ([`reveal`]). The renderers' events reach the
 //! app as the views' `NativeEvent`s.
@@ -18,6 +20,7 @@ use std::{
         Arc,
         atomic::{AtomicBool, Ordering},
     },
+    time::{Duration, Instant},
 };
 
 use gtk4::{self as gtk, gdk, glib, prelude::*};
@@ -255,7 +258,7 @@ fn start(surface: &Surface) {
         gpu.ticking_active.store(true, Ordering::SeqCst);
         gpu.surface.clone()
     };
-    root.add_tick_callback(move |view, _| {
+    root.add_tick_callback(move |view, clock| {
         let Some(surface) = weak.upgrade() else {
             return glib::ControlFlow::Break;
         };
@@ -263,7 +266,7 @@ fn start(surface: &Surface) {
         if surface.gpu.borrow().ticking.as_ref() != Some(view) {
             return glib::ControlFlow::Break;
         }
-        if frame(&surface) {
+        if frame(&surface, clock) {
             return glib::ControlFlow::Continue;
         }
         // Clear `ticking_active` first, then re-check once to close the Dekker
@@ -297,9 +300,36 @@ fn start(surface: &Surface) {
     });
 }
 
+/// When what `clock`'s current frame paints reaches the screen, as GDK
+/// predicts it, and the refresh period, as the compositor reported it for the
+/// frames before. `refresh_info`'s own time is that of the refresh the frame
+/// starts at, one before it is shown. `None` until the compositor has
+/// reported a frame, or where nothing does (Xvfb).
+fn display_target(clock: &gdk::FrameClock) -> Option<(Instant, Duration)> {
+    let (period, _) = clock.refresh_info(clock.frame_time());
+    let shown = clock.current_timings()?.predicted_presentation_time();
+    target_at(Instant::now(), glib::monotonic_time(), shown, period)
+}
+
+/// `shown`, on GLib's monotonic clock in microseconds, as an [`Instant`]:
+/// `now` is the same moment as `monotonic` there. A `shown` of zero is GDK
+/// saying it does not know.
+fn target_at(now: Instant, monotonic: i64, shown: i64, period: i64) -> Option<(Instant, Duration)> {
+    if shown <= 0 || period <= 0 {
+        return None;
+    }
+    let away = Duration::from_micros(shown.abs_diff(monotonic));
+    let at = if shown >= monotonic {
+        now.checked_add(away)?
+    } else {
+        now.checked_sub(away)?
+    };
+    Some((at, Duration::from_micros(period.unsigned_abs())))
+}
+
 /// One frame of the clock: asks for the frames due, shows those done,
 /// reports the events; whether to tick again.
-fn frame(surface: &Rc<Surface>) -> bool {
+fn frame(surface: &Rc<Surface>, clock: &gdk::FrameClock) -> bool {
     sync(surface);
     let mut new = Vec::new();
     let events = {
@@ -307,6 +337,9 @@ fn frame(surface: &Rc<Surface>) -> bool {
         let Some(views) = gpu.views.as_mut() else {
             return false;
         };
+        if let Some((shown, period)) = display_target(clock) {
+            views.set_display(shown, period);
+        }
         views.tick(|id| new.push(id));
         for id in &new {
             let texture = views
@@ -413,6 +446,24 @@ mod tests {
                     multiview_mask: None,
                 });
         }
+    }
+
+    #[test]
+    fn a_presentation_time_is_told_on_the_clock_of_instants() {
+        let now = Instant::now();
+        let ahead = target_at(now, 5_000_000, 5_012_000, 16_667);
+        assert_eq!(
+            ahead,
+            Some((
+                now + Duration::from_millis(12),
+                Duration::from_micros(16_667)
+            ))
+        );
+        // A tick that runs late names a refresh already past.
+        let past = target_at(now, 5_000_000, 4_999_000, 16_667).unwrap().0;
+        assert_eq!(past, now - Duration::from_millis(1));
+        // Nothing reported yet.
+        assert_eq!(target_at(now, 5_000_000, 0, 16_667), None);
     }
 
     #[test]

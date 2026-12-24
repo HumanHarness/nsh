@@ -220,6 +220,7 @@ pub struct GpuFrame<'a> {
     scale: f32,
     time: Duration,
     shown: Option<Instant>,
+    refresh: Option<Duration>,
     keepable: bool,
     kept: bool,
     encoder: &'a mut wgpu::CommandEncoder,
@@ -253,6 +254,9 @@ pub struct GpuFrameParts<'a> {
     /// When the frame is expected on screen ([`GpuFrame::shown_at`]), where
     /// the runtime can tell.
     pub shown: Option<Instant>,
+    /// How long the display shows each frame ([`GpuFrame::refresh_period`]),
+    /// where the runtime can tell.
+    pub refresh: Option<Duration>,
     /// The runtime can keep the frame on screen instead of this one
     /// ([`GpuFrame::keep`]).
     pub keepable: bool,
@@ -284,6 +288,7 @@ impl<'a> GpuFrameParts<'a> {
             encoder,
             events,
             shown: None,
+            refresh: None,
             keepable: false,
         }
     }
@@ -292,6 +297,13 @@ impl<'a> GpuFrameParts<'a> {
     #[must_use]
     pub fn shown_at(mut self, at: Instant) -> Self {
         self.shown = Some(at);
+        self
+    }
+
+    /// The display refreshes every `period` ([`GpuFrame::refresh_period`]).
+    #[must_use]
+    pub fn refresh_period(mut self, period: Duration) -> Self {
+        self.refresh = Some(period);
         self
     }
 
@@ -319,6 +331,7 @@ impl<'a> GpuFrame<'a> {
             encoder,
             events,
             shown,
+            refresh,
             keepable,
         } = parts;
         Self {
@@ -331,6 +344,7 @@ impl<'a> GpuFrame<'a> {
             scale,
             time,
             shown,
+            refresh,
             keepable,
             kept: false,
             encoder,
@@ -421,6 +435,17 @@ impl<'a> GpuFrame<'a> {
     /// with it.
     pub fn shown_at(&self) -> Option<Instant> {
         self.shown
+    }
+
+    /// The display's refresh period, told with [`Self::shown_at`]: the frame
+    /// is on screen from that instant for this long at least. A renderer
+    /// playing at a rate of its own (a film at 30 fps on a 60 Hz display)
+    /// draws the picture due in the middle of that time rather than at its
+    /// first instant, so a prediction off by a fraction of a refresh does
+    /// not change which picture that is. `None` where the platform does not
+    /// tell its display's timing.
+    pub fn refresh_period(&self) -> Option<Duration> {
+        self.refresh
     }
 
     /// Keeps the frame on screen instead of this one, when this one would
