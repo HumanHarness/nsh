@@ -1,0 +1,14 @@
+diff --git a/src/values.rs b/src/values.rs
+index fb8e0cf..403dde2 100644
+--- a/src/values.rs
++++ b/src/values.rs
+@@ -679,6 +679,9 @@ impl Mounted {
+             if s.hidden { "hidden" } else { "visible" }.into(),
+         );
+         out.put("cursor", s.cursor.name().into());
++        if let Some(c) = s.cursor_color {
++            out.put("cursorColor", color(c));
++        }
+         if let Some(t) = s.transition {
+             let p = t.properties;
+             use nsh_core::TransitionProps as T;

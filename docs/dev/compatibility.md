@@ -124,8 +124,10 @@ API. Its checks:
 
 Until a release is recorded the last two have nothing to check: nothing is frozen.
 
-`cargo xtask compat` runs them all: it clones `nsh-compat` into `target/nsh-compat/nsh-compat` (or brings it up to
-date; one with changes of its own is used as it is), links this checkout as `target/nsh-compat/nsh`, builds `nsh` and
+`cargo xtask compat` runs them all: it clones `nsh-compat` into `target/nsh-compat/nsh-compat` at the revision that
+goes with this fork (`REVISION` in `crates/xtask/src/compat.rs`, and `ref` in the workflow; both move with each merge of
+upstream), applies `tests/compat/nsh-compat.patch`, which teaches it the styles only this fork has (a checkout with
+other changes is used as it is), links this checkout as `target/nsh-compat/nsh`, builds `nsh` and
 runs `nsh-compat`'s tests with this checkout's Cargo cache. The Compat workflow does the same with both repositories
 checked out side by side. Its job, `compat`, is a check `main` requires, so it reports on every pull request: one
 that changes nothing the checks build passes in seconds, the others run them. `nsh-compat`'s own CI runs it against NSH's `main`, so a change to
