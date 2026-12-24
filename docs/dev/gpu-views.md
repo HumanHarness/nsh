@@ -44,6 +44,8 @@ handle) and `crates/nsh-engine/src/gpu.rs` (the runtime) are the reference; this
   Callbacks registered via `GpuFrame::on_gpu_done` run via `wgpu::Queue::on_submitted_work_done`, and the render thread
   polls with bounded exponential backoff while any are pending (until all complete or the device is lost) so they fire
   even after the display clock pauses.
+  When the app stops, each backend drops its `GpuViews`, which waits for the render thread to end with its renderers
+  and device: the process may exit next, and a renderer's own threads must not be using the GPU then.
 
 ## Display timing and kept frames
 

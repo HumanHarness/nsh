@@ -177,6 +177,19 @@ pub(crate) fn deleted(surface: &Rc<Surface>, view: &NshView) {
     }
 }
 
+/// The app stopped: its views render no more. Returns once the render thread
+/// has ended, its renderers and the device gone with it: the process may exit
+/// next, and unloads the GPU's driver under any thread still using it.
+pub(crate) fn clear(surface: &Surface) {
+    let views = {
+        let mut gpu = surface.gpu.borrow_mut();
+        gpu.shown.clear();
+        gpu.views.take()
+    };
+    // Joins the render thread, no borrow held.
+    drop(views);
+}
+
 /// Sizes the views, tells those out of sight; `true` when one wants a
 /// frame.
 fn sync(surface: &Surface) -> bool {
@@ -518,5 +531,51 @@ mod tests {
             // GDK downloads as B8g8r8a8Premultiplied.
             assert_eq!(first, [0, 0, 255, 255]);
         }
+    }
+
+    #[test]
+    fn a_stopped_app_lets_its_renderers_go() {
+        /// Holds what the test counts, for as long as the renderer lives.
+        struct Held {
+            _alive: Arc<()>,
+        }
+
+        impl GpuRenderer for Held {
+            fn render(&mut self, _: &mut GpuFrame<'_>) {}
+        }
+
+        gtk_test::run(|| {
+            let surface = gtk_test::surface();
+            let window = gtk_test::show(&surface);
+            let id: NodeId = 2;
+            let alive = Arc::new(());
+            let held = alive.clone();
+            apply(
+                &surface,
+                &[
+                    MountItem::Create {
+                        id,
+                        kind: ViewKind::View,
+                    },
+                    MountItem::Insert {
+                        parent: ROOT_ID,
+                        child: id,
+                        before: None,
+                    },
+                    MountItem::GpuView {
+                        id,
+                        source: Some(nsh_gpu::renderer_source(move || Held {
+                            _alive: held.clone(),
+                        })),
+                    },
+                ],
+            );
+            assert!(Arc::strong_count(&alive) > 1, "the renderer is mounted");
+            surface.stop();
+            // Not later: the process may exit as soon as this returns, under
+            // the threads of a renderer still there.
+            assert_eq!(Arc::strong_count(&alive), 1);
+            window.close();
+        });
     }
 }
