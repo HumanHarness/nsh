@@ -50,8 +50,9 @@ handle) and `crates/nsh-engine/src/gpu.rs` (the runtime) are the reference; this
 - **When a frame is shown** (`GpuFrame::shown_at`): a backend that knows its display's timing calls
   `GpuViews::set_display(shown, period)` before a tick on its display clock: when what the tick shows reaches the
   screen, and the refresh period. The tick sends it with `Command::Frame`; each frame submitted records the display
-  frame it was asked at (`SharedFrames::asked`), and the tick that collects it counts the display frames between
-  (`Lag`, at most `MAX_LAG`, else a stall that says nothing of the next frame). A frame is told `shown + lag ×
+  frame it was asked at (`SharedFrames::asked`), and the tick that collects it counts the display frames told
+  between (`Lag`, at most `MAX_LAG`, else a stall that says nothing of the next frame). It counts ticks, not time: a late
+  tick shows a frame late that was ready long before, and by time the next frame was told one refresh too many. A frame is told `shown + lag ×
   period`, and `period` itself (`GpuFrame::refresh_period`): a renderer playing at a rate of its own draws the picture due in
   the middle of the refresh, which a prediction a little off does not change. Ticks off the display clock (a wake-up's `ready`, a deadline's frame) set nothing: their frames are told
   `None` and measure nothing.

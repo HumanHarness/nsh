@@ -235,9 +235,9 @@ impl Shared {
 struct SharedFrames {
     target: FrameTarget,
     presentation: Presentation,
-    /// When the display frame of the tick that asked for the newest frame
-    /// submitted reaches the screen (none: the tick had no display timing).
-    asked: Option<Instant>,
+    /// The display frame of the tick that asked for the newest frame
+    /// submitted ([`Display::n`]; none: the tick had no display timing).
+    asked: Option<u64>,
     /// Display frames between the tick that asks for a frame and the tick
     /// that shows it, as the last frame collected took ([`Lag`]).
     lag: Lag,
@@ -246,7 +246,9 @@ struct SharedFrames {
 /// Display frames between the tick that asks for a frame and the tick that
 /// shows it: the render thread renders after the tick asking, and the
 /// frame is collected by a later one once the GPU is done (one, unless the
-/// GPU or the renderer took longer).
+/// GPU or the renderer took longer). Counted in ticks, not in time: a tick
+/// that comes late (the compositor or the main thread was held up) shows a
+/// frame late that was ready long before, and says nothing of the next.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Lag(u32);
 
@@ -261,14 +263,10 @@ impl Default for Lag {
 const MAX_LAG: u32 = 4;
 
 impl Lag {
-    /// The lag of a frame asked by a tick whose display frame reaches the
-    /// screen at `asked` and shown by one whose reaches it at `shown`.
-    fn of(asked: Instant, shown: Instant, period: Duration) -> Option<Self> {
-        if period.is_zero() {
-            return None;
-        }
-        let frames = shown.checked_duration_since(asked)?.as_secs_f64() / period.as_secs_f64();
-        let frames = frames.round() as u32;
+    /// The lag of a frame asked by the display frame `asked` and shown by
+    /// the one `shown` ([`Display::n`]).
+    fn of(asked: u64, shown: u64) -> Option<Self> {
+        let frames = u32::try_from(shown.checked_sub(asked)?).ok()?;
         (frames <= MAX_LAG).then_some(Self(frames))
     }
 }
@@ -279,6 +277,8 @@ impl Lag {
 struct Display {
     shown: Instant,
     period: Duration,
+    /// The display frames told before it.
+    n: u64,
 }
 
 /// Lag can shrink by several refreshes in one tick. Two successive
@@ -439,6 +439,8 @@ pub struct GpuViews {
     vulkan_guard: Option<Arc<crate::vulkan_guard::VulkanGuard>>,
     /// The display frame of the next tick ([`Self::set_display`]).
     display: Option<Display>,
+    /// The display frames told so far.
+    displays: u64,
 }
 
 impl GpuViews {
@@ -461,6 +463,7 @@ impl GpuViews {
             wake: Default::default(),
             vulkan_guard,
             display: None,
+            displays: 0,
         }
     }
 
@@ -644,7 +647,12 @@ impl GpuViews {
     /// (`GpuFrame::shown_at`). A tick without it (off the display's clock,
     /// or a backend that cannot tell) measures nothing and tells nothing.
     pub fn set_display(&mut self, shown: Instant, period: Duration) {
-        self.display = Some(Display { shown, period });
+        self.display = Some(Display {
+            shown,
+            period,
+            n: self.displays,
+        });
+        self.displays += 1;
     }
 
     /// Asks the render thread for the frames due, and collects the frames
@@ -667,7 +675,7 @@ impl GpuViews {
                         frames.presentation = Presentation::Frame;
                         // How many display frames this one took to be shown.
                         if let (Some(asked), Some(display)) = (frames.asked, display)
-                            && let Some(lag) = Lag::of(asked, display.shown, display.period)
+                            && let Some(lag) = Lag::of(asked, display.n)
                         {
                             frames.lag = lag;
                         }
@@ -1293,7 +1301,7 @@ fn render(
     // no new frame to collect.
     if !kept {
         let mut shared = view.shared.frames();
-        shared.asked = display.map(|d| d.shown);
+        shared.asked = display.map(|d| d.n);
         shared.target.submit(&device.queue, destination, encoder);
         drop(shared);
         if let Some(guard) = &device.vulkan_guard {
@@ -1411,19 +1419,21 @@ mod tests {
     }
 
     /// A frame asked at one display frame and shown at the next took one;
-    /// one shown two later took two; a stall counts nothing.
+    /// one shown two later took two; a stall counts nothing. However late the
+    /// display frame that shows it, it is one display frame.
     #[test]
     fn a_frames_lag_is_the_display_frames_it_took_to_be_shown() {
         let t = Instant::now();
         let period = Duration::from_micros(16_667);
-        assert_eq!(Lag::of(t, t + period, period), Some(Lag(1)));
-        assert_eq!(
-            Lag::of(t, t + period * 2 + Duration::from_millis(2), period),
-            Some(Lag(2))
-        );
-        assert_eq!(Lag::of(t, t + period * 9, period), None);
-        assert_eq!(Lag::of(t + period, t, period), None);
-        let display = Display { shown: t, period };
+        assert_eq!(Lag::of(4, 5), Some(Lag(1)));
+        assert_eq!(Lag::of(4, 6), Some(Lag(2)));
+        assert_eq!(Lag::of(4, 13), None);
+        assert_eq!(Lag::of(5, 4), None);
+        let display = Display {
+            shown: t,
+            period,
+            n: 0,
+        };
         assert_eq!(display.shown_after(Lag(2)), t + period * 2);
     }
 
@@ -1435,6 +1445,7 @@ mod tests {
             Some(Display {
                 shown: t + period * n,
                 period,
+                n: n.into(),
             })
         };
         let mut last = None;
@@ -1513,7 +1524,8 @@ mod tests {
         let t0 = Instant::now() + Duration::from_secs(1);
         views.set_display(t0, period);
         views.tick(|_| {});
-        // Collected two display frames on.
+        // The next display frame is late, and shows it: still one.
+        let late = views.displays;
         let start = Instant::now();
         loop {
             if views
@@ -1527,7 +1539,8 @@ mod tests {
             if views.with_frame(1, |f| f.width).unwrap_or(0) > 0 {
                 break;
             }
-            views.set_display(t0 + period * 2, period);
+            views.displays = late;
+            views.set_display(t0 + period * 3, period);
             let mut new = false;
             views.tick(|id| new |= id == 1);
             if new {
@@ -1540,11 +1553,11 @@ mod tests {
             shown.lock().unwrap().first(),
             Some(&Some((t0 + period, period)))
         );
-        assert_eq!(views.views[&1].shared.frames().lag, Lag(2));
+        assert_eq!(views.views[&1].shared.frames().lag, Lag(1));
         // Kept: asked again, nothing comes back, and red stays shown.
         views.set_props(1, &[("keep".into(), Some(JsonValue::from(true)))]);
         let before = shown.lock().unwrap().len();
-        views.set_display(t0 + period * 3, period);
+        views.set_display(t0 + period * 4, period);
         views.tick(|_| {});
         std::thread::sleep(Duration::from_millis(50));
         let mut new = false;
