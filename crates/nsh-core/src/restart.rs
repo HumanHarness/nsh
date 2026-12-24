@@ -55,9 +55,9 @@ pub(crate) fn set_program(path: PathBuf) {
 }
 
 /// The program the app runs from: the one [`remember_program`] took before
-/// something replaced the app on disk, else this process' executable, or the AppImage
-/// it runs from. What
-/// a restart starts, and what the desktops' login items start at login.
+/// something replaced the app on disk, else this process' executable, or the
+/// AppImage it runs from. What a restart starts, and what the desktops' login
+/// items start at login.
 pub fn program_path() -> io::Result<PathBuf> {
     match PROGRAM.lock().unwrap_or_else(|e| e.into_inner()).clone() {
         Some(exe) => Ok(exe),
@@ -72,7 +72,10 @@ fn running_program() -> io::Result<PathBuf> {
     if cfg!(all(target_os = "linux", not(target_env = "ohos")))
         && let (Some(mounted), Some(image)) =
             (std::env::var_os("APPDIR"), std::env::var_os("APPIMAGE"))
-        && let Some(image) = appimage(&exe, Path::new(&mounted), Path::new(&image))
+        // Resolved, as the executable's path is: the temporary directory
+        // may be a link.
+        && let Ok(mounted) = std::fs::canonicalize(mounted)
+        && let Some(image) = appimage(&exe, &mounted, Path::new(&image))
     {
         return Ok(image);
     }

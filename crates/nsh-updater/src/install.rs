@@ -136,7 +136,8 @@ fn appimage_of(executable: &Path) -> Option<PathBuf> {
     if !cfg!(all(target_os = "linux", not(target_env = "ohos"))) {
         return None;
     }
-    let mounted = PathBuf::from(std::env::var_os("APPDIR")?);
+    // Resolved, as `executable` is: the temporary directory may be a link.
+    let mounted = std::fs::canonicalize(std::env::var_os("APPDIR")?).ok()?;
     let image = PathBuf::from(std::env::var_os("APPIMAGE")?);
     in_appimage(executable, &mounted, &image).then_some(image)
 }
