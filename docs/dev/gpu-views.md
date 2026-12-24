@@ -51,8 +51,9 @@ handle) and `crates/nsh-engine/src/gpu.rs` (the runtime) are the reference; this
   `GpuViews::set_display(shown, period)` before a tick on its display clock: when what the tick shows reaches the
   screen, and the refresh period. The tick sends it with `Command::Frame`; each frame submitted records the display
   frame it was asked at (`SharedFrames::asked`), and the tick that collects it counts the display frames told
-  between (`Lag`, at most `MAX_LAG`, else a stall that says nothing of the next frame). It counts ticks, not time: a late
-  tick shows a frame late that was ready long before, and by time the next frame was told one refresh too many. A frame is told `shown + lag ×
+  between (`Lag`, at most `MAX_LAG`, else a stall that says nothing of the next frame). It counts the display frames that
+  had a tick, however many each had, not time: a late tick shows a frame late that was ready long before, and by time the
+  next frame was told one refresh too many. A frame is told `shown + lag ×
   period`, and `period` itself (`GpuFrame::refresh_period`): a renderer playing at a rate of its own draws the picture due in
   the middle of the refresh, which a prediction a little off does not change. Ticks off the display clock (a wake-up's `ready`, a deadline's frame) set nothing: their frames are told
   `None` and measure nothing.
@@ -61,9 +62,14 @@ handle) and `crates/nsh-engine/src/gpu.rs` (the runtime) are the reference; this
   - **Windows**: `DwmGetCompositionTimingInfo`: the vertical blank after now (the window's swap chain presents with
     `Present(1)`) plus one refresh for the compositor, converted from QPC to `Instant`. A prediction: nothing reports
     when the compositor actually showed the frame.
-  - **Linux**: the frame clock's `current_timings`: GDK's predicted presentation time, converted from GLib's monotonic
-    clock to `Instant`, with `refresh_info`'s interval. `None` until the compositor reported a frame's time, and where
-    nothing reports it (Xvfb).
+  - **Linux, Wayland**: the compositor says when each frame was shown (`wp_presentation`, asked on GDK's connection
+    before GDK commits the frame, `presentation.rs`). Those times and the refresh interval give every later refresh; a
+    tick's frame is shown at the first one from `began + ahead`, where `ahead` moves only when a frame was shown at
+    another refresh than that.
+  - **Linux, X11**, and Wayland until a first frame is reported: the frame clock's `current_timings`, GDK's predicted
+    presentation time, converted from GLib's monotonic clock to `Instant`, with `refresh_info`'s interval. On Wayland,
+    GTK up to 4.22 only guesses it from when the compositor asked for the next frame, up to half a refresh off and
+    moving as it plays. `None` where nothing reports a time (Xvfb).
   - **iOS, Android, web**: not told yet (`None`).
 - **Kept frames** (`GpuFrame::keep`): a renderer that animates to play something at its own rate (a film at 24 or 30
   fps on a 60 or 120 Hz display) keeps the frame on screen at a display frame that would show the same picture.
