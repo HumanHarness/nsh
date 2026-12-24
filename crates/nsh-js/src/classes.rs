@@ -158,11 +158,7 @@ impl Drop for ClassObject {
         // they are released first: its drop calling or posting one finds
         // it gone instead of a freed function.
         if Rc::strong_count(&self.instance) == 1 {
-            self.instance.trace(&mut Tracer::new(&mut |handle| {
-                if let Some(callback) = (handle as &dyn Any).downcast_ref::<JsCallback>() {
-                    callback.release();
-                }
-            }));
+            self.instance.trace(&mut Tracer::new(&mut release_callback));
         }
     }
 }
@@ -176,9 +172,7 @@ impl Trace for ClassObject {
             return;
         }
         self.instance.trace(&mut Tracer::new(&mut |handle| {
-            if let Some(callback) = (handle as &dyn Any).downcast_ref::<JsCallback>()
-                && let Some(v) = callback.peek()
-            {
+            if let Some(v) = peek_callback(handle) {
                 mark(v);
             }
         }));
@@ -1461,6 +1455,20 @@ impl JsCallback {
             .ok()?
             .get(&self.key)
             .copied()
+    }
+}
+
+/// The function `handle` keeps, for the collector: what owns the callback
+/// marks it (nothing while the table is busy).
+pub(crate) fn peek_callback(handle: &dyn CallbackHandle) -> Option<Raw> {
+    (handle as &dyn Any).downcast_ref::<JsCallback>()?.peek()
+}
+
+/// Lets go of the function `handle` keeps, as its owner is finalized: a
+/// call Rust makes after finds it gone instead of a freed function.
+pub(crate) fn release_callback(handle: &dyn CallbackHandle) {
+    if let Some(callback) = (handle as &dyn Any).downcast_ref::<JsCallback>() {
+        callback.release();
     }
 }
 

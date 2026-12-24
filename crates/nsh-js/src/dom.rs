@@ -28,7 +28,7 @@ use std::{
     rc::Rc,
 };
 
-use nsh_core::{EventKind, NodeId, Op, Tag, decl, platform::Os};
+use nsh_core::{CanDrop, EventKind, NodeId, Op, Tag, decl, element::CallbackHandle, platform::Os};
 use rquickjs::{Ctx, Value, qjs};
 use rustc_hash::FxHashMap;
 
@@ -162,6 +162,11 @@ struct NodeData {
     /// Values of props that may hold native animation nodes (`style`,
     /// `pan`, ...), kept alive with the view (owned).
     retained: Vec<(std::borrow::Cow<'static, str>, JsValue)>,
+    /// Its `canDrop`, which the core calls. The function goes with the
+    /// node's object, not with the core's prop: it may reach the node (its
+    /// `ref`), and the core lets go of the prop only once the node is
+    /// collected.
+    can_drop: Option<Rc<dyn CallbackHandle>>,
     /// A `<Scroll>`'s content container (`contentStyle` /
     /// `contentClass`), one of its children that takes the others
     /// ([`DETACHED`]: none).
@@ -867,6 +872,7 @@ fn new_node(cx: *mut JsContext, id: NodeId, text: bool, tag: Option<Tag>) -> JsV
         selection_menu: false,
         platform_keys: Vec::new(),
         retained: Vec::new(),
+        can_drop: None,
         parent_ptr: ptr::null_mut(),
         first_child: ptr::null_mut(),
         last_child: ptr::null_mut(),
@@ -1312,6 +1318,9 @@ unsafe extern "C" fn node_finalize(rt: *mut qjs::JSRuntime, obj: JsValue) {
         unsafe { qjs::JS_FreeValueRT(rt, v) };
     }
     unsafe { qjs::JS_FreeValueRT(rt, data.popped) };
+    if let Some(can_drop) = &data.can_drop {
+        crate::classes::release_callback(&**can_drop);
+    }
 }
 
 unsafe extern "C" fn node_mark(rt: *mut qjs::JSRuntime, obj: JsValue, mark: qjs::JS_MarkFunc) {
@@ -1341,6 +1350,13 @@ unsafe extern "C" fn node_mark(rt: *mut qjs::JSRuntime, obj: JsValue, mark: qjs:
         unsafe { qjs::JS_MarkValue(rt, v, mark) };
     }
     unsafe { qjs::JS_MarkValue(rt, data.popped, mark) };
+    if let Some(v) = data
+        .can_drop
+        .as_deref()
+        .and_then(crate::classes::peek_callback)
+    {
+        unsafe { qjs::JS_MarkValue(rt, v, mark) };
+    }
 }
 
 // --- The tree mirror ----------------------------------------------------------
@@ -2393,6 +2409,13 @@ fn set_prop(
     if let Ok(Some(Op::SetProp { prop, .. })) = &mut decoded {
         // A `blob:` URL's bytes are in this VM: they go with the source.
         crate::web::blob::resolve_image_source(cx, prop);
+        if let nsh_core::Prop::CanDrop(can_drop) = prop {
+            let kept = can_drop.as_ref().and_then(CanDrop::handle).cloned();
+            // SAFETY: live node data; the old one drops after the write
+            // (freeing its function may run finalizers).
+            let old = unsafe { std::mem::replace(&mut (*p).can_drop, kept) };
+            drop(old);
+        }
     }
     // A native component's prop that was an animated value and is not any
     // more is unbound first (its new value is sent, not kept for later).
@@ -8680,6 +8703,42 @@ mod tests {
         assert_eq!(&first[first.len() - 2..], ["release 2", "release 4"]);
         host.collect_garbage();
         assert!(ops(&host, true).is_empty(), "the kept view stays");
+    }
+
+    #[test]
+    fn a_can_drop_that_reaches_its_node_does_not_keep_it() {
+        let host = Host::new().unwrap();
+        host.eval_source(
+            r#"
+            import { element, prop } from "nsh:rt";
+            const target = () => {
+                const v = element("view");
+                prop(v, "canDrop", () => v !== null);
+                return v;
+            };
+            target();
+            globalThis.keep = target();
+            "#,
+        )
+        .unwrap();
+        // Held as the core holds a view's props: until its release.
+        let mut set = Vec::new();
+        host.take_ops(&mut set);
+        host.collect_garbage();
+        assert_eq!(ops(&host, true), ["release 2"], "the kept view stays");
+        // The kept view's function is still there to ask.
+        let asks: Vec<_> = set
+            .iter()
+            .filter_map(|op| match op {
+                Op::SetProp {
+                    prop: nsh_core::Prop::CanDrop(Some(can_drop)),
+                    ..
+                } => can_drop.handle(),
+                _ => None,
+            })
+            .map(|handle| crate::classes::peek_callback(&**handle).is_some())
+            .collect();
+        assert_eq!(asks, [false, true]);
     }
 
     #[test]

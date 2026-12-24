@@ -417,6 +417,22 @@ test("discarded signal cycles are collected without disposing the app", { skip: 
 });
 
 
+test("a canDrop that reaches its node does not keep it", { skip: !path || !global.gc }, async () => {
+  const { dom, close } = await fixture();
+  const target = () => {
+    const node = dom.rt.element("view");
+    dom.rt.prop(node, "canDrop", () => node !== null);
+    return node;
+  };
+  // The ops wait here with the props in them, as the core holds a view's until its release.
+  const gone = new WeakRef(target());
+  const kept = target();
+  for (let i = 0; i < 30; i++) { await new Promise(resolve => setTimeout(resolve, 5)); global.gc(); }
+  assert.equal(gone.deref(), undefined);
+  assert.ok(kept);
+  close();
+});
+
 test("class cycles collect, escaped callbacks stay live, and old callbacks are inert after remount", { skip: !path || !global.gc }, async () => {
   let f = await fixture();
   let modules = f.modules();
