@@ -962,7 +962,7 @@ fn steps(v: &str) -> Option<f32> {
 fn fraction(v: &str) -> Option<f32> {
     let (a, b) = v.split_once('/')?;
     let (a, b) = (int(a)?, int(b)?);
-    (b > 0.0).then(|| a / b)
+    (b > 0.0).then_some(a / b)
 }
 
 /// A ring's width or offset in brackets, with or without its hint
