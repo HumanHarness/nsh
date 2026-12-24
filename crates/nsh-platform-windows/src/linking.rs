@@ -4,7 +4,9 @@
 //! - Registration: `HKCU\Software\Classes\<scheme>` marks the scheme a URL
 //!   protocol whose `shell\open\command` runs the executable with the URL as
 //!   its argument. Written at startup by the release runner ([`start`]) when
-//!   the command differs from what is there: the app may have moved. The
+//!   the command differs from what is there: the app may have moved. Another
+//!   copy of the app that is still there keeps it, unless the one starting
+//!   is the installed one ([`crate::copies`]). The
 //!   development host registers nothing. Run from an MSIX package, these
 //!   writes stay in the package's own registry; the package's manifest
 //!   declares the schemes and file types instead (`nsh-cli`'s `msix.rs`),
@@ -131,7 +133,7 @@ pub(crate) fn start(
     FILE_TYPES.with(|t| *t.borrow_mut() = file_types.to_vec());
     if !cfg!(feature = "dev") {
         for scheme in schemes {
-            if let Err(err) = register(scheme, name) {
+            if let Err(err) = register(id, scheme, name) {
                 log::warn!("links: cannot register the scheme {scheme}: {err}");
             }
         }
@@ -433,13 +435,17 @@ fn matches(arg: &str, schemes: &[String]) -> bool {
 }
 
 /// Registers `scheme` for this executable under the current user, when its
-/// command is not this executable's already.
-fn register(scheme: &str, name: &str) -> Result<()> {
+/// command is not this executable's already and the app `id` has no other
+/// copy holding it ([`crate::copies`]).
+fn register(id: &str, scheme: &str, name: &str) -> Result<()> {
     let exe = std::env::current_exe().map_err(|_| windows::core::Error::from_thread())?;
     let key = format!("Software\\Classes\\{scheme}");
     let command_key = format!("{key}\\shell\\open\\command");
     let command = format!("\"{}\" \"%1\"", exe.display());
-    if read_value(&command_key).as_deref() == Some(command.as_str()) {
+    let current = read_value(&command_key);
+    if current.as_deref() == Some(command.as_str())
+        || !crate::copies::takes(id, current.as_deref(), &exe)
+    {
         return Ok(());
     }
     set_value(&key, None, &format!("URL:{name}"))?;
@@ -455,7 +461,8 @@ fn register(scheme: &str, name: &str) -> Result<()> {
 /// Registers each of `file_types` as a ProgID of the app `id`
 /// (`<id>.<n>`), opened by this executable, and lists it under its
 /// extensions' `OpenWithProgids`; the ProgID is written again when its
-/// command is not this executable's.
+/// command is not this executable's, unless another copy holds it
+/// ([`crate::copies`]).
 fn register_file_types(id: &str, file_types: &[FileType]) -> Result<()> {
     if file_types.is_empty() {
         return Ok(());
@@ -474,7 +481,10 @@ fn register_file_types(id: &str, file_types: &[FileType]) -> Result<()> {
                 "",
             )?;
         }
-        if read_value(&command_key).as_deref() == Some(command.as_str()) {
+        let current = read_value(&command_key);
+        if current.as_deref() == Some(command.as_str())
+            || !crate::copies::takes(id, current.as_deref(), &exe)
+        {
             continue;
         }
         set_value(&key, None, &file_type.name)?;
@@ -496,7 +506,8 @@ fn folder_verb_key(id: &str) -> String {
 /// Adds "Open with <name>" to folders' context menu in Explorer
 /// (`Directory\shell\<id>`), running this executable with the folder, when
 /// one of `file_types` is folders ([`FileType::is_folder`]); written again
-/// when its command is not this executable's. Without a folder type, removes
+/// when its command is not this executable's, unless another copy holds it
+/// ([`crate::copies`]). Without a folder type, removes
 /// the verb when this executable wrote it, so an app that stops opening
 /// folders leaves no entry that does nothing.
 fn register_folders(id: &str, name: &str, file_types: &[FileType]) -> Result<()> {
@@ -512,7 +523,9 @@ fn register_folders(id: &str, name: &str, file_types: &[FileType]) -> Result<()>
         }
         return Ok(());
     }
-    if current.as_deref() == Some(command.as_str()) {
+    if current.as_deref() == Some(command.as_str())
+        || !crate::copies::takes(id, current.as_deref(), &exe)
+    {
         return Ok(());
     }
     set_value(&key, None, &format!("Open with {name}"))?;
@@ -521,7 +534,7 @@ fn register_folders(id: &str, name: &str, file_types: &[FileType]) -> Result<()>
 }
 
 /// The default string value of `key` under `HKEY_CURRENT_USER`.
-fn read_value(key: &str) -> Option<String> {
+pub(crate) fn read_value(key: &str) -> Option<String> {
     let key = HSTRING::from(key);
     let mut size = 0u32;
     // SAFETY: asks for the size only.
@@ -588,6 +601,33 @@ mod tests {
         assert!(!matches("other://x", &schemes));
         assert!(!matches("-ToastActivated", &schemes));
         assert!(!matches("C:\\path", &schemes));
+    }
+
+    #[test]
+    fn a_scheme_another_copy_holds_stays_its_own_while_it_is_there() {
+        let scheme = format!("nsh-test-scheme-{}", std::process::id());
+        let key = format!("Software\\Classes\\{scheme}");
+        let command = format!("{key}\\shell\\open\\command");
+        let register = || register("com.example.nsh-scheme-test", &scheme, "Test").unwrap();
+        let exe = std::env::current_exe().unwrap();
+        let mine = format!("\"{}\" \"%1\"", exe.display());
+
+        let dir = std::env::temp_dir().join(&scheme);
+        std::fs::create_dir_all(&dir).unwrap();
+        let other = dir.join("App.exe");
+        std::fs::write(&other, b"").unwrap();
+        let theirs = format!("\"{}\" \"%1\"", other.display());
+        set_value(&command, None, &theirs).unwrap();
+        register();
+        assert_eq!(read_value(&command), Some(theirs));
+
+        std::fs::remove_dir_all(&dir).unwrap();
+        register();
+        assert_eq!(read_value(&command), Some(mine));
+        // SAFETY: a valid string; the test's own key.
+        unsafe { RegDeleteTreeW(HKEY_CURRENT_USER, &HSTRING::from(key)) }
+            .ok()
+            .unwrap();
     }
 
     #[test]
