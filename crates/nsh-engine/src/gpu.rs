@@ -246,9 +246,10 @@ struct SharedFrames {
 /// Display frames between the tick that asks for a frame and the tick that
 /// shows it: the render thread renders after the tick asking, and the
 /// frame is collected by a later one once the GPU is done (one, unless the
-/// GPU or the renderer took longer). Counted in ticks, not in time: a tick
-/// that comes late (the compositor or the main thread was held up) shows a
-/// frame late that was ready long before, and says nothing of the next.
+/// GPU or the renderer took longer). Counted in the display frames that had
+/// a tick, not in time: a tick that comes late (the compositor or the main
+/// thread was held up) shows a frame late that was ready long before, and
+/// says nothing of the next.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Lag(u32);
 
@@ -277,7 +278,7 @@ impl Lag {
 struct Display {
     shown: Instant,
     period: Duration,
-    /// The display frames told before it.
+    /// Which display frame it is, counted from the first told.
     n: u64,
 }
 
@@ -439,8 +440,9 @@ pub struct GpuViews {
     vulkan_guard: Option<Arc<crate::vulkan_guard::VulkanGuard>>,
     /// The display frame of the next tick ([`Self::set_display`]).
     display: Option<Display>,
-    /// The display frames told so far.
+    /// The display frames told so far, and when the last is shown.
     displays: u64,
+    last_shown: Option<Instant>,
 }
 
 impl GpuViews {
@@ -464,6 +466,7 @@ impl GpuViews {
             vulkan_guard,
             display: None,
             displays: 0,
+            last_shown: None,
         }
     }
 
@@ -647,12 +650,17 @@ impl GpuViews {
     /// (`GpuFrame::shown_at`). A tick without it (off the display's clock,
     /// or a backend that cannot tell) measures nothing and tells nothing.
     pub fn set_display(&mut self, shown: Instant, period: Duration) {
+        // Another tick for the refresh of the last one counts no more.
+        let next = (self.last_shown).is_none_or(|last| shown > last + period / 2);
+        if next {
+            self.displays += 1;
+            self.last_shown = Some(shown);
+        }
         self.display = Some(Display {
             shown,
             period,
             n: self.displays,
         });
-        self.displays += 1;
     }
 
     /// Asks the render thread for the frames due, and collects the frames
@@ -1524,8 +1532,8 @@ mod tests {
         let t0 = Instant::now() + Duration::from_secs(1);
         views.set_display(t0, period);
         views.tick(|_| {});
-        // The next display frame is late, and shows it: still one.
-        let late = views.displays;
+        // The next display frame is late, and shows it, however many ticks
+        // it takes: still one.
         let start = Instant::now();
         loop {
             if views
@@ -1539,7 +1547,6 @@ mod tests {
             if views.with_frame(1, |f| f.width).unwrap_or(0) > 0 {
                 break;
             }
-            views.displays = late;
             views.set_display(t0 + period * 3, period);
             let mut new = false;
             views.tick(|id| new |= id == 1);
