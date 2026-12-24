@@ -124,6 +124,11 @@ impl GpuViews {
         false
     }
 
+    /// Nothing is shown, so nothing is timed.
+    pub fn set_display(&mut self, shown: Instant, period: Duration) {
+        let _ = (shown, period);
+    }
+
     /// Nothing to do.
     pub fn tick(&mut self, f: impl FnMut(NodeId)) {
         drop(f);

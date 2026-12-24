@@ -65,7 +65,8 @@ carries bubblewrap's reason, as when WebKitGTK is not installed.
   out, so a view never measures itself: its parent places it in `size_allocate` at the core's frame (origin, scroll
   offset, sticky shift and transform in one `gsk::Transform`, the offset at whole points as GTK places its own widgets);
   frames are kept as `f32` points and the integer
-  allocation only bounds picking. `snapshot` draws, in order: shadows and background (`decor.rs`), the content (text,
+  allocation only bounds picking. A scale that moves (an animation, a transition) goes in steps of 1/1024
+  (`moving_scale`): GSK draws text at the scale it is shown at, and Pango keeps a font pattern for each scale for good. `snapshot` draws, in order: shadows and background (`decor.rs`), the content (text,
   image, canvas), the children (clipped to the rounded bounds with `overflow: hidden`), the border, then hosted GTK
   widgets (`ViewState::natives`: text editors, videos, web views).
 - **One hop per commit.** The engine runs on its own thread (`nsh_engine::Engine`); its sink queues each commit and wakes
