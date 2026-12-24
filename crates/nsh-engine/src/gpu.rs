@@ -265,10 +265,12 @@ const MAX_LAG: u32 = 4;
 
 impl Lag {
     /// The lag of a frame asked by the display frame `asked` and shown by
-    /// the one `shown` ([`Display::n`]).
+    /// the one `shown` ([`Display::n`]). A second tick in the refresh the
+    /// frame was asked at may show it at once, which says nothing of the
+    /// next: the first display frame to show that is the one after it.
     fn of(asked: u64, shown: u64) -> Option<Self> {
         let frames = u32::try_from(shown.checked_sub(asked)?).ok()?;
-        (frames <= MAX_LAG).then_some(Self(frames))
+        (1..=MAX_LAG).contains(&frames).then_some(Self(frames))
     }
 }
 
@@ -1437,6 +1439,8 @@ mod tests {
         assert_eq!(Lag::of(4, 6), Some(Lag(2)));
         assert_eq!(Lag::of(4, 13), None);
         assert_eq!(Lag::of(5, 4), None);
+        // A second tick in the refresh it was asked at.
+        assert_eq!(Lag::of(4, 4), None);
         let display = Display {
             shown: t,
             period,
