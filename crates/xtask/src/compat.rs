@@ -22,6 +22,11 @@ use crate::{android::root, term};
 /// Where the repository is cloned from.
 const REPOSITORY: &str = "https://github.com/longbridge/nsh-compat.git";
 
+/// The revision that goes with this fork, which is at NSH v0.10.0: later ones
+/// use APIs of NSH's own main. Moves with each merge of upstream, together
+/// with `ref` in `.github/workflows/compat.yml`.
+const REVISION: &str = "57061b3e951405f1b7f1e815978bedee9ef0277a";
+
 pub(crate) fn compat(record: Option<&str>) -> anyhow::Result<()> {
     let root = root();
     let repo = checkout(&root)?;
@@ -74,7 +79,36 @@ pub(crate) fn compat(record: Option<&str>) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// `target/nsh-compat/nsh-compat`, cloned or brought up to date (left as
+/// What this fork adds to the checks, from the checkout's root: how the
+/// styles only it has are written, for the cases that use them.
+const PATCH: &str = "tests/compat/nsh-compat.patch";
+
+/// Checks out [`REVISION`] in `repo`, with [`PATCH`] on it.
+fn pin(root: &Path, repo: &Path) -> anyhow::Result<()> {
+    term::run(
+        Command::new("git")
+            .current_dir(repo)
+            .args(["checkout", "--quiet", "--detach", REVISION]),
+    )?;
+    term::run(
+        Command::new("git")
+            .current_dir(repo)
+            .arg("apply")
+            .arg(root.join(PATCH)),
+    )
+}
+
+/// Takes [`PATCH`] off again, so what is left are changes made by hand. An
+/// error is a checkout without it, or with an older one: left as it is.
+fn unpatch(root: &Path, repo: &Path) {
+    let _ = Command::new("git")
+        .current_dir(repo)
+        .args(["apply", "--reverse"])
+        .arg(root.join(PATCH))
+        .output();
+}
+
+/// `target/nsh-compat/nsh-compat`, cloned or brought to [`REVISION`] (left as
 /// it is when it has changes of its own, being worked on), with
 /// `target/nsh-compat/nsh` linked to `root`.
 fn checkout(root: &Path) -> anyhow::Result<PathBuf> {
@@ -84,17 +118,19 @@ fn checkout(root: &Path) -> anyhow::Result<PathBuf> {
     std::fs::create_dir_all(&dir)?;
     let repo = dir.join("nsh-compat");
     if repo.join(".git").exists() {
+        unpatch(root, &repo);
         let status = Command::new("git")
             .current_dir(&repo)
             .args(["status", "--porcelain"])
             .output()
             .context("git status")?;
         if status.stdout.is_empty() {
-            term::run(Command::new("git").current_dir(&repo).args([
-                "pull",
-                "--ff-only",
-                "--quiet",
-            ]))?;
+            term::run(
+                Command::new("git")
+                    .current_dir(&repo)
+                    .args(["fetch", "--quiet", "origin"]),
+            )?;
+            pin(root, &repo)?;
         } else {
             term::warn(format!("{} has changes: used as it is", repo.display()));
         }
@@ -104,6 +140,7 @@ fn checkout(root: &Path) -> anyhow::Result<PathBuf> {
                 .args(["clone", "--quiet", REPOSITORY])
                 .arg(&repo),
         )?;
+        pin(root, &repo)?;
     }
     let link = dir.join("nsh");
     let _ = std::fs::remove_file(&link);

@@ -52,7 +52,8 @@ pub(crate) fn apply_extra(extra: Extra, mut m: gsk::Transform, height: f32) -> g
         m = m.rotate(extra.rotate.to_degrees());
     }
     if extra.scale != 1.0 {
-        m = m.scale(extra.scale, extra.scale);
+        let scale = crate::view::moving_scale(extra.scale);
+        m = m.scale(scale, scale);
     }
     m
 }
