@@ -45,11 +45,6 @@ impl GpuViews {
     }
 
     /// Ignored.
-    pub fn set_display(&mut self, shown: Instant, period: Duration) {
-        let _ = (shown, period);
-    }
-
-    /// Ignored.
     pub fn set_props(&mut self, id: NodeId, props: &[(Arc<str>, Option<JsonValue>)]) {
         let _ = (id, props);
     }
