@@ -119,7 +119,7 @@ impl GpuViews {
         false
     }
 
-    /// Ignored.
+    /// Nothing is shown, so nothing is timed.
     pub fn set_display(&mut self, shown: Instant, period: Duration) {
         let _ = (shown, period);
     }

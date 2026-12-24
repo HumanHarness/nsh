@@ -114,6 +114,10 @@ jobs:
         if: steps.run.outputs.check == 'true'
         with:
           repository: longbridge/nsh-compat
+          # This fork is at NSH v0.10.0; later revisions use APIs of NSH's
+          # own main. Move it, and REVISION in crates/xtask/src/compat.rs,
+          # with each merge of upstream.
+          ref: 57061b3e951405f1b7f1e815978bedee9ef0277a
           path: nsh-compat
 
       # QuickJS is C (bindgen needs libclang).
@@ -158,4 +162,6 @@ jobs:
         working-directory: nsh-compat
         run: |
           cp ../nsh/Cargo.lock .
+          # The styles only this fork has.
+          git apply ../nsh/tests/compat/nsh-compat.patch
           cargo test --target-dir ../nsh/target --features nsh-core/shader,nsh-base/emoji-picker,nsh-engine/websocket
