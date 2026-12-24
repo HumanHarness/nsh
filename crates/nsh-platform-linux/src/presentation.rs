@@ -26,22 +26,28 @@ const MONOTONIC: u32 = 1;
 /// ever.
 const KEPT: Duration = Duration::from_secs(60);
 
-/// The refreshes of the display a window shows on, and how long before one
-/// a frame must begin to be shown at it. Times are in nanoseconds on the
-/// monotonic clock.
+/// The frames [`Refreshes`] takes the usual latency from: a few held up among
+/// them change nothing, and a latency that changed is the usual one after half
+/// of them.
+const FRAMES: usize = 9;
+
+/// The refreshes of the display a window shows on, and how long a frame takes
+/// to be shown. Times are in nanoseconds on the monotonic clock.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct Refreshes {
     /// When the last frame known of was shown (zero: none).
     shown: i64,
     period: i64,
-    /// A frame begun at `t` is shown at the first refresh from `t + ahead`.
-    ahead: i64,
+    /// From a frame's begin to the refresh it was shown at, for the last
+    /// frames: `seen` of them so far, the next at `seen % FRAMES`.
+    latencies: [i64; FRAMES],
+    seen: usize,
+    /// The middle one of them.
+    latency: i64,
 }
 
 impl Refreshes {
-    /// A frame begun at `began` was shown at `shown`. That bounds `ahead` to
-    /// one refresh, and none is shown before it begins; inside those bounds
-    /// it stays, so a frame begun a little early or late changes nothing.
+    /// A frame begun at `began` was shown at `shown`.
     fn saw(&mut self, began: i64, shown: i64, period: i64) {
         if period <= 0 {
             // A display that refreshes when there is something to show.
@@ -49,21 +55,31 @@ impl Refreshes {
             return;
         }
         if self.period != period {
-            self.ahead = shown - began - period / 2;
+            *self = Self::default();
         }
-        let most = shown - began;
-        self.ahead = self.ahead.clamp((most - period + 1).max(0), most.max(0));
+        self.latencies[self.seen % FRAMES] = shown - began;
+        self.seen += 1;
+        let mut latencies = self.latencies;
+        let latencies = &mut latencies[..self.seen.min(FRAMES)];
+        latencies.sort_unstable();
+        self.latency = latencies[latencies.len() / 2];
         self.shown = shown;
         self.period = period;
     }
 
-    /// When a frame begun at `began` is shown.
+    /// When a frame begun at `began` is shown: at the refresh nearest to the
+    /// time frames take. Frames begin at about one place in a refresh, so that
+    /// is half a refresh from where a frame would be told another one: a
+    /// little early or late changes nothing. When exactly the compositor stops
+    /// taking frames for a refresh would tell a late one better, but no answer
+    /// says it, it moves, and told by a guess of it that lies where frames
+    /// begin, they are told now one refresh and now the next.
     fn next(&self, began: i64) -> Option<i64> {
         if self.period == 0 || began - self.shown > KEPT.as_nanos() as i64 {
             return None;
         }
-        let from = began + self.ahead - self.shown;
-        Some(self.shown + (from + self.period - 1).div_euclid(self.period) * self.period)
+        let from = began + self.latency - self.shown;
+        Some(self.shown + (from + self.period / 2).div_euclid(self.period) * self.period)
     }
 }
 
@@ -199,11 +215,13 @@ mod tests {
 
     const PERIOD: i64 = 16_665_731;
 
-    /// Frames begun within half a refresh of each other, for a compositor that
-    /// takes what came a time before a refresh nobody tells: nearly all are
-    /// told the refresh they are shown at, and all a refresh.
+    /// Frames that begin within a millisecond of one place in a refresh, but
+    /// for a few late ones, shown by a compositor that takes what came a time
+    /// before a refresh nobody tells, and that starts and stops keeping a frame
+    /// more on the way: the refreshes told go on one by one with the frames,
+    /// and are those the frames are shown at.
     #[test]
-    fn a_frame_is_told_the_refresh_it_is_shown_at() {
+    fn frames_are_told_one_refresh_after_another() {
         for seed in 0..200_u64 {
             let mut state = seed;
             let mut random = |below: i64| {
@@ -212,31 +230,50 @@ mod tests {
                     .wrapping_add(1);
                 (state >> 33) as i64 % below
             };
-            // The compositor takes what came this long before a refresh.
-            let ahead = PERIOD / 4 + random(PERIOD);
+            // The compositor takes what came this long before a refresh: not a
+            // time within the millisecond, where it shows the frames themselves
+            // now at one refresh and now at the next.
+            let mut ahead = 1 + random(PERIOD - 1_000_000) + random(3) * PERIOD;
             let mut refreshes = Refreshes::default();
-            let (mut told, mut wrong) = (0, 0);
             let mut on_its_way = std::collections::VecDeque::<(i64, i64)>::new();
-            for n in 0..600 {
-                let began = 1_000_000_000 + n * PERIOD + random(PERIOD / 2);
+            let (mut told, mut uneven, mut wrong, mut late) = (0, 0, 0, 0);
+            let mut last = None;
+            for n in 0..1200 {
+                let refresh = 1_000_000_000 + n * PERIOD;
+                let held_up = random(40) == 0;
+                let by = if held_up { PERIOD } else { 1_000_000 };
+                let began = refresh + random(by);
+                if n % 400 == 399 {
+                    ahead += if n == 399 { PERIOD } else { -PERIOD };
+                }
                 while let Some(&(began, shown)) = on_its_way.front()
-                    && shown < began.max(1_000_000_000 + n * PERIOD)
+                    && shown < refresh
                 {
                     refreshes.saw(began, shown, PERIOD);
                     on_its_way.pop_front();
                 }
                 let shown = (began + ahead + PERIOD - 1).div_euclid(PERIOD) * PERIOD;
-                if let Some(next) = refreshes.next(began) {
+                let next = refreshes.next(began);
+                if let Some(next) = next {
                     assert_eq!((next - shown) % PERIOD, 0, "seed {seed}: between refreshes");
                     told += 1;
-                    wrong += i32::from(next != shown);
+                    late += i32::from(held_up);
+                    if !held_up {
+                        wrong += i32::from(next != shown);
+                        uneven += i32::from(
+                            last.is_some_and(|(before, told)| next - told != (n - before) * PERIOD),
+                        );
+                        last = Some((n, next));
+                    }
                 }
                 // A film at half the display's rate changes every other one.
                 if n % 2 == 0 {
                     on_its_way.push_back((began, shown));
                 }
             }
-            assert!(told > 590, "seed {seed}: told {told}");
+            assert!(told > 1190 && late > 0, "seed {seed}: told {told}");
+            // One refresh more, then one less, as the latency changes.
+            assert!(uneven <= 4, "seed {seed}: {uneven} uneven of {told}");
             assert!(wrong * 20 < told, "seed {seed}: {wrong} wrong of {told}");
         }
     }

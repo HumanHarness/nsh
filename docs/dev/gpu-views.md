@@ -64,8 +64,8 @@ handle) and `crates/nsh-engine/src/gpu.rs` (the runtime) are the reference; this
     when the compositor actually showed the frame.
   - **Linux, Wayland**: the compositor says when each frame was shown (`wp_presentation`, asked on GDK's connection
     before GDK commits the frame, `presentation.rs`). Those times and the refresh interval give every later refresh; a
-    tick's frame is shown at the first one from `began + ahead`, where `ahead` moves only when a frame was shown at
-    another refresh than that.
+    tick's frame is told the one nearest to `began` + the usual latency (the median of the last nine frames'), so a
+    tick a little early or late is told no other refresh.
   - **Linux, X11**, and Wayland until a first frame is reported: the frame clock's `current_timings`, GDK's predicted
     presentation time, converted from GLib's monotonic clock to `Instant`, with `refresh_info`'s interval. On Wayland,
     GTK up to 4.22 only guesses it from when the compositor asked for the next frame, up to half a refresh off and
