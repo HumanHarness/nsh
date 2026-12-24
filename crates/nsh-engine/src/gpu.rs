@@ -1470,11 +1470,14 @@ mod tests {
         }
     }
 
+    /// When each frame was told it is shown, and for how long.
+    type Told = Arc<Mutex<Vec<Option<(Instant, Duration)>>>>;
+
     /// Draws red, or keeps the frame on screen once `keep` is set; tells
     /// when each frame it drew was to be shown.
     struct Keeper {
         keep: bool,
-        shown: Arc<Mutex<Vec<Option<(Instant, Duration)>>>>,
+        shown: Told,
     }
 
     impl GpuRenderer for Keeper {
