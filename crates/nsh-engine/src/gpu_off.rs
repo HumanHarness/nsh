@@ -2,7 +2,10 @@
 //! render thread and no GPU, so GPU views draw nothing of their own. The
 //! backends' code stays the same either way.
 
-use std::sync::Arc;
+use std::{
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 use nsh_core::{
     JsonValue, NodeId,
@@ -39,6 +42,11 @@ impl GpuViews {
                 "GPU view {id}: this build has no GPU renderer (feature `shader`); GPU views draw nothing"
             );
         }
+    }
+
+    /// Ignored.
+    pub fn set_display(&mut self, shown: Instant, period: Duration) {
+        let _ = (shown, period);
     }
 
     /// Ignored.
