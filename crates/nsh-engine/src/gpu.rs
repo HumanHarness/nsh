@@ -28,8 +28,9 @@
 //! and the refresh period. Each frame collected says how many display
 //! frames it took from the tick that asked for it to the tick that showed
 //! it, and the frames asked after it are told when they will be on screen
-//! by that count (`GpuFrame::shown_at`), so a renderer playing on a clock
-//! draws what is due then. A renderer that keeps the frame on screen
+//! by that count (`GpuFrame::shown_at`), and for how long each stays
+//! (`GpuFrame::refresh_period`), so a renderer playing on a clock draws
+//! what is due then. A renderer that keeps the frame on screen
 //! (`GpuFrame::keep`) submits nothing and shows nothing new.
 //!
 //! On Android the frames are presented to an `ANativeWindow` of a
@@ -1275,6 +1276,9 @@ fn render(
     if let Some(target) = presentation_target(&mut view.last_target, display, lag) {
         parts = parts.shown_at(target);
     }
+    if let Some(display) = display {
+        parts = parts.refresh_period(display.period);
+    }
     // Android presents a window's texture once acquired: a frame there is
     // always drawn.
     #[cfg(not(target_os = "android"))]
@@ -1447,11 +1451,14 @@ mod tests {
         }
     }
 
+    /// When each frame was told it is shown, and for how long.
+    type Told = Arc<Mutex<Vec<Option<(Instant, Duration)>>>>;
+
     /// Draws red, or keeps the frame on screen once `keep` is set; tells
     /// when each frame it drew was to be shown.
     struct Keeper {
         keep: bool,
-        shown: Arc<Mutex<Vec<Option<Instant>>>>,
+        shown: Told,
     }
 
     impl GpuRenderer for Keeper {
@@ -1465,7 +1472,8 @@ mod tests {
             if self.keep && frame.keep() {
                 return;
             }
-            self.shown.lock().unwrap().push(frame.shown_at());
+            let told = frame.shown_at().zip(frame.refresh_period());
+            self.shown.lock().unwrap().push(told);
             let target = frame.target().clone();
             let _pass = frame
                 .encoder()
@@ -1531,7 +1539,10 @@ mod tests {
             assert!(start.elapsed() < Duration::from_secs(5), "no frame");
             std::thread::sleep(Duration::from_millis(2));
         }
-        assert_eq!(shown.lock().unwrap().first(), Some(&Some(t0 + period)));
+        assert_eq!(
+            shown.lock().unwrap().first(),
+            Some(&Some((t0 + period, period)))
+        );
         assert_eq!(views.views[&1].shared.frames().lag, Lag(2));
         // Kept: asked again, nothing comes back, and red stays shown.
         views.set_props(1, &[("keep".into(), Some(JsonValue::from(true)))]);
