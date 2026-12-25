@@ -1736,6 +1736,9 @@ pub(crate) fn host_outside_calls<'a>(cx: Ctx) -> CallHost<'a> {
 /// (a promise's, when it settles) or the message of what it threw; without
 /// a reply, what it throws is reported as uncaught.
 pub(crate) fn run_call(cx: Ctx, mut call: JsCall) {
+    if !call.wanted() {
+        return;
+    }
     let callback = call.callback().clone();
     let function = (callback.as_ref() as &dyn Any)
         .downcast_ref::<JsCallback>()

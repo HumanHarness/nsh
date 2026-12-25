@@ -211,7 +211,7 @@ impl Bindings {
         callback
     }
     pub(super) fn run_call(&self, mut call: JsCall) {
-        if self.stopped.get() {
+        if self.stopped.get() || !call.wanted() {
             return;
         }
         let callback = call.callback().value(self);
