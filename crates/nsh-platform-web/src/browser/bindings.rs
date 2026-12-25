@@ -144,17 +144,20 @@ impl Bindings {
                 continue;
             }
             instance.trace(&mut nsh_core::element::Tracer::new(&mut |callback| {
-                let any: &dyn std::any::Any = callback;
-                if let Some(callback) = any.downcast_ref::<BrowserCallback>()
-                    && Weak::ptr_eq(&callback.host, &self.own)
-                    && !self.stopped.get()
-                    && let Ok(value) = callback.value.try_borrow()
-                    && let Some(value) = &*value
-                {
-                    edges.push((0, id, 0, value.0));
+                if let Some(value) = self.callback_id(callback) {
+                    edges.push((0, id, 0, value));
                 }
             }));
         }
+    }
+    /// The value `callback` keeps, for the collector: what owns the
+    /// callback reports it.
+    pub(super) fn callback_id(&self, callback: &dyn CallbackHandle) -> Option<u32> {
+        let callback = (callback as &dyn std::any::Any).downcast_ref::<BrowserCallback>()?;
+        if self.stopped.get() || !Weak::ptr_eq(&callback.host, &self.own) {
+            return None;
+        }
+        Some(callback.value.try_borrow().ok()?.as_ref()?.0)
     }
     pub(super) fn stop(&self) {
         if self.stopped.replace(true) {
@@ -208,7 +211,7 @@ impl Bindings {
         callback
     }
     pub(super) fn run_call(&self, mut call: JsCall) {
-        if self.stopped.get() {
+        if self.stopped.get() || !call.wanted() {
             return;
         }
         let callback = call.callback().value(self);

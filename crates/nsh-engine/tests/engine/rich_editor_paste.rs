@@ -140,3 +140,29 @@ mount(() => <View>
     }
     assert_eq!(shown(&rx, "done"), "done ERR_ACCESS_DENIED true");
 }
+
+/// An event is heard in JS's next turn. Stopping the listener or disposing
+/// of the editor before that turn means it is not heard: the listener would
+/// find the editor gone.
+#[test]
+fn a_stopped_listener_does_not_hear_what_was_posted_before() {
+    let app = r#"import { mount, signal, Text } from "nsh";
+import { createRichEditor } from "nsh/base";
+const result = signal("ready");
+const heard = [];
+const editors = [];
+const edit = (name, end) => {
+  const ed = createRichEditor({ content: "" });
+  editors.push(ed);
+  const stop = ed.on("revision", () => heard.push(name));
+  ed.insertContent("x");
+  end(ed, stop);
+};
+edit("kept", () => {});
+edit("stopped", (_, stop) => stop());
+edit("disposed", (ed) => ed.dispose());
+setTimeout(() => result.set("done " + heard.join()), 50);
+mount(() => <Text>{result()}</Text>);"#;
+    let (_engine, rx) = start_with(app, vec![nsh_base::registry()], Some("{}"));
+    assert_eq!(shown(&rx, "done"), "done kept");
+}

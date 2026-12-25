@@ -69,7 +69,9 @@ Any view is a drag source while it has `dragValue` (Rust `.drag_value(..)`) and 
 presses outside (`core/drag.rs`, whose module docs describe it): no platform code, the same on every backend and
 headless. A source mounts `Touch` so the platform reports its touches; the destinations' four drag events are raised by the
 core and never mounted (Android's `Native.java` still lists their codes, as it lists every kind). `canDrop` is a host prop
-holding a JS function (`HostInput::callback`) asked once per drag with `Callback::call_async`; the value of a JS
+holding a JS function (`HostInput::callback`) asked once per drag with `Callback::call_async`; the
+function belongs to the node's JS object (`NodeData::can_drop`, the browser's `Node::can_drop`), which the collectors
+trace, so one that reaches its own node (its `ref`) does not keep the node and its views alive; the value of a JS
 source is its JSON (`HostInput::json`), carried in `EventPayload::Drag`. `dragPreview` is an overlay the core makes
 inside the source, as for `tooltip`, hidden until the drag (`OverlayProp::DragPreview`, which Rust's `drag_preview`
 sets on its own overlay). Destinations are hit tested from the last layout on every move and every ~16 ms tick, which
