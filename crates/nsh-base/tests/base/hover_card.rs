@@ -1,7 +1,8 @@
 //! `HoverCard` on a Mac: it opens once the pointer rested on the trigger
 //! for its open delay (the keyboard focus opens nothing), stays open while
 //! the pointer moves into the card, closes its close delay after the
-//! pointer left both, and at once on Escape; the pointer back on either
+//! pointer left both, and at once on Escape; a secondary click while it is
+//! shown opens the menu under the pointer; the pointer back on either
 //! within the close delay, or on the trigger while the card goes, keeps
 //! it, while the focus on the trigger or in the card holds nothing; a delay of `Infinity` never ends and one of `NaN` is none; a
 //! controlled card shows what the app says; a hover sends the platform
@@ -51,6 +52,8 @@ fn HoverScreen(props: ScreenProps) -> impl IntoElement {
     let changes = signal(Vec::<String>::new());
     let life = signal(Vec::<&str>::new());
     let shown = signal(false);
+    // The context menus the trigger and the place away from it were asked for.
+    let menus = signal(Vec::<&str>::new());
     let link_focused = signal(false);
     // The focus coming into the card's place and leaving it, as the view
     // around the card hears it.
@@ -78,6 +81,9 @@ fn HoverScreen(props: ScreenProps) -> impl IntoElement {
                 .focusable(true)
                 .w(px(100.0))
                 .h(px(30.0))
+                .on_context_menu(move |_: &nsh_core::ContextMenuEvent| {
+                    menus.update(|m| m.push("trigger"))
+                })
                 .child(text("@ada")),
         )
         .child(
@@ -106,7 +112,15 @@ fn HoverScreen(props: ScreenProps) -> impl IntoElement {
         .pt(px(100.0))
         .pl(px(40.0))
         .child(view().element_ref(&place).child(card))
-        .child(view().test_id("away").h(px(200.0)).child(text("Away")))
+        .child(
+            view()
+                .test_id("away")
+                .h(px(200.0))
+                .on_context_menu(move |_: &nsh_core::ContextMenuEvent| {
+                    menus.update(|m| m.push("away"))
+                })
+                .child(text("Away")),
+        )
         .child(
             view()
                 .test_id("toggle")
@@ -119,6 +133,7 @@ fn HoverScreen(props: ScreenProps) -> impl IntoElement {
             format!("Changes: {}", changes.get().join(" "))
         }))
         .child(text(move || format!("Life: {}", life.get().join(" "))))
+        .child(text(move || format!("Menus: {}", menus.get().join(" "))))
         .child(text(move || {
             format!("Profile focused: {}", link_focused.get())
         }))
@@ -237,6 +252,24 @@ fn escape_closes_a_hover_card_at_once() {
     // The pointer still on the trigger opens it only once it comes again.
     app.run_for(Duration::from_millis(1000)).unwrap();
     assert!(!app.shows("Ada Lovelace"));
+}
+
+#[test]
+fn a_secondary_click_opens_the_triggers_menu_while_its_hover_card_is_shown() {
+    let (mut app, _) = start(false, true);
+    open_by_hover(&mut app);
+    app.right_click("id:trigger").unwrap();
+    app.wait_for("Menus: trigger").unwrap();
+}
+
+#[test]
+fn a_secondary_click_elsewhere_closes_a_hover_card_and_opens_the_menu_there() {
+    let (mut app, _) = start(false, true);
+    open_by_hover(&mut app);
+    app.right_click("id:away").unwrap();
+    app.wait_for("Menus: away").unwrap();
+    app.wait_for("Changes: true:Hover false:PressOutside")
+        .unwrap();
 }
 
 #[test]

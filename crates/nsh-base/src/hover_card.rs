@@ -308,6 +308,10 @@ pub fn HoverCard(props: HoverCardProps, cx: Scope<HoverCardEvent>) -> impl IntoE
                     .on_position(move |p: &OverlayPosition| {
                         cx.emit(HoverCardEvent::Position(p.placement, p.bounds, p.available))
                     })
+                    // It is there because the pointer rests on the trigger:
+                    // a secondary click is for what is under the pointer,
+                    // and opens its menu as if no card were shown.
+                    .pass_secondary_press(true)
                     .on_press_outside(move |_: &Point<Points>| {
                         if open.get_untracked() {
                             at_once(false, OpenChangeReason::PressOutside);

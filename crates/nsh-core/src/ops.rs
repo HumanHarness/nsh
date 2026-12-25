@@ -2933,7 +2933,8 @@ pub enum OverlayProp {
     #[prop(reset = OverlayProp::Trigger(None))]
     Trigger(Option<Option<NodeId>>),
     /// Internal (components): a press outside leaves it open (`nsh-base`'s
-    /// `Popover` and `Menu` with `closeOnPressOutside={false}`), so a
+    /// `Popover` and `Menu` with `closeOnPressOutside={false}`), or it is
+    /// there for a resting pointer alone (its `HoverCard`), so a
     /// secondary click outside it goes on to what is under the pointer as
     /// it hears `onPressOutside`: the view there hears `onContextMenu` (or
     /// the platform's menu opens) rather than the click only telling it.

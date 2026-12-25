@@ -12,7 +12,8 @@ behind a link, the quote behind a ticker. On the desktops and in desktop browser
 on the trigger for `openDelay` (600 ms). It stays open while the pointer moves from the trigger onto the card and back,
 and closes `closeDelay` (300 ms) after the pointer has left both. Like Radix's hover card, it follows the pointer only:
 the keyboard focus neither opens nor holds it. Escape and a press outside close it
-at once. On phones and
+at once. A secondary click goes on to what is under the pointer, so a trigger with a context menu opens it while its
+card is shown. On phones and
 tablets a press on the trigger opens and closes it, and a press outside closes it.
 
 `HoverCard` from [`nsh/base`](../modules/nsh-base.md) draws nothing of its own: the trigger is your element, the
