@@ -254,6 +254,11 @@ impl Gfx {
     }
 }
 
+#[cfg(test)]
+pub(crate) fn zz_create() -> Result<Gfx> {
+    Gfx::new()
+}
+
 fn create_d3d(driver: D3D_DRIVER_TYPE) -> Result<ID3D11Device> {
     let mut device = None;
     // NSH draws with a device from the thread that made it (video decoding,

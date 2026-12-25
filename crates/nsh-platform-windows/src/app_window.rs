@@ -169,6 +169,11 @@ fn get(surface: &Surface, id: NodeId) -> Option<Rc<AppWindow>> {
         .cloned()
 }
 
+#[cfg(test)]
+pub(crate) fn zz_window(surface: &Surface, id: NodeId) -> Weak<AppWindow> {
+    Rc::downgrade(&get(surface, id).unwrap())
+}
+
 /// Whether dialog root `id` is shown in a window of its own.
 pub(crate) fn is_window(surface: &Surface, id: NodeId) -> bool {
     surface.windows.borrow().iter().any(|w| w.id == id)

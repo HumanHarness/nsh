@@ -80,6 +80,8 @@ mod view;
 mod window;
 mod window_close;
 mod window_state;
+#[cfg(test)]
+mod zz_leak;
 
 pub use nsh_core::{
     Cursor, FocusDirection, file_type,
