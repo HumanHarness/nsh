@@ -6,7 +6,10 @@ use std::{
 };
 
 use nsh_core::{
-    EventKind, NodeId, Op, Tag, element::PropError, id_table::IdTable, js::host::HostInput,
+    CanDrop, EventKind, NodeId, Op, Prop, Tag,
+    element::{CallbackHandle, PropError},
+    id_table::IdTable,
+    js::host::HostInput,
 };
 
 use super::{
@@ -28,6 +31,11 @@ struct Node {
     /// A scroll view's content container, once `contentStyle` /
     /// `contentClass` made it: its children are inserted into it.
     content: Option<NodeId>,
+    /// Its `canDrop`, which the core calls. The function goes with the
+    /// node's object, not with the core's prop: it may reach the node (its
+    /// `ref`), and the core lets go of the prop only once the node is
+    /// collected.
+    can_drop: Option<Rc<dyn CallbackHandle>>,
 }
 pub(super) struct Dom {
     bindings: Rc<Bindings>,
@@ -62,6 +70,7 @@ impl Dom {
                 prev_sibling: None,
                 next_sibling: None,
                 content: None,
+                can_drop: None,
             },
         );
         Self {
@@ -95,6 +104,7 @@ impl Dom {
                     prev_sibling: None,
                     next_sibling: None,
                     content: None,
+                    can_drop: None,
                 },
             );
         }
@@ -419,7 +429,15 @@ impl Dom {
             .is_some_and(|n| n.parent == Some(parent) && n.next_sibling == before)
     }
     pub(super) fn trace_edges(&self, edges: &mut Vec<(u32, u32, u32, u32)>) {
-        for (_, node) in self.nodes.borrow().iter() {
+        for (slot, node) in self.nodes.borrow().iter() {
+            // One callback is made per function: held by more than this node
+            // and the core's prop, something else needs it, so it is a root.
+            if let Some(can_drop) = &node.can_drop
+                && Rc::strong_count(can_drop) <= 2
+                && let Some(value) = self.bindings.callback_id(&**can_drop)
+            {
+                edges.push((2, (slot << 1) as NodeId, 0, value));
+            }
             if let (Some(parent), Some(value)) = (node.parent, &node.mounted)
                 && parent != 1
             {
@@ -543,6 +561,20 @@ impl Dom {
                 let decoded =
                     protocol::decode_prop(id, tag, name, compat::Value::new(value), &mut warnings)?;
                 self.warnings.borrow_mut().merge(warnings);
+                if let Some(Op::SetProp {
+                    prop: Prop::CanDrop(can_drop),
+                    ..
+                }) = &decoded
+                {
+                    let kept = can_drop.as_ref().and_then(CanDrop::handle).cloned();
+                    // Dropped once the nodes are no longer borrowed.
+                    let old = self
+                        .nodes
+                        .borrow_mut()
+                        .get_mut(slot)
+                        .and_then(|n| std::mem::replace(&mut n.can_drop, kept));
+                    drop(old);
+                }
                 if let Some(op) = decoded {
                     self.bindings.ops.borrow_mut().push(op);
                 }
