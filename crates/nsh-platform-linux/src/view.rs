@@ -471,7 +471,18 @@ impl ViewState {
             m = m.translate_3d(&graphene::Point3D::new(0.0, 0.0, oz));
         }
         for (i, op) in t.ops().iter().enumerate() {
-            let v = self.anim.transform[i].unwrap_or(op.value);
+            let v = match self.anim.transform[i] {
+                Some(v)
+                    if matches!(
+                        op.kind,
+                        TransformKind::Scale | TransformKind::ScaleX | TransformKind::ScaleY
+                    ) =>
+                {
+                    moving_scale(v)
+                }
+                Some(v) => v,
+                None => op.value,
+            };
             m = match op.kind {
                 TransformKind::TranslateX => m.translate(&graphene::Point::new(v, 0.0)),
                 TransformKind::TranslateY => m.translate(&graphene::Point::new(0.0, v)),
@@ -550,6 +561,22 @@ fn placement(x: f32, y: f32, transform: Option<gsk::Transform>, scale: f32) -> g
     } else {
         t.translate(&graphene::Point::new(nudge, 0.0))
     }
+}
+
+/// The steps a moving scale takes to 1: an edge 500 points from the origin is
+/// at most a quarter of a point off, and only while it moves.
+const SCALE_STEPS: f32 = 1024.0;
+
+/// A scale on its way (an animation's, a transition's) at the nearest step.
+///
+/// GSK draws text at the scale it is shown at, and Pango keeps the font
+/// pattern made for each scale for as long as its font map lives
+/// (`pattern_hash` in `pangofc-fontmap.c` has no removal). A spring is at a
+/// new scale on every frame, so its text would add patterns for as long as
+/// the app runs. In steps the same scales come again, and their glyphs are
+/// found in GSK's cache too.
+pub(crate) fn moving_scale(v: f32) -> f32 {
+    (v * SCALE_STEPS).round() / SCALE_STEPS
 }
 
 /// `v` (points) rounded to the nearest device pixel at `scale` pixels a point.
@@ -1501,7 +1528,7 @@ mod tests {
         geometry::{Axis, bounds, point, px, size},
     };
 
-    use super::{NshView, exact_damage, snap};
+    use super::{NshView, SCALE_STEPS, exact_damage, snap};
 
     /// A list's recycled cells are read in the order they show, not in the
     /// order their widgets were made in: a scroll view's content, and a
@@ -1661,6 +1688,60 @@ mod tests {
         assert_eq!(snap(10.4, 1.0), 10.0);
         assert_eq!(snap(10.3, 2.0), 10.5);
         assert_eq!(snap(-3.2, 1.0), -3.0);
+    }
+
+    /// Pango keeps a font pattern for every scale text was ever drawn at, so
+    /// a view whose scale moves must come back to the same scales: springs
+    /// between 0.9 and 1, sampled at different times, show few of them.
+    #[test]
+    fn a_moving_scale_shows_few_scales() {
+        use std::collections::HashSet;
+
+        use nsh_core::{MountItem, ROOT_ID, TransformKind, ViewStyle};
+
+        use crate::gtk_test::{apply, run, surface, view};
+
+        run(|| {
+            let surface = surface();
+            let mut style = ViewStyle::default();
+            style.transform.push(TransformKind::Scale, 0.7);
+            apply(
+                &surface,
+                &[
+                    MountItem::Create {
+                        id: 2,
+                        kind: ViewKind::View,
+                    },
+                    MountItem::Insert {
+                        parent: ROOT_ID,
+                        child: 2,
+                        before: None,
+                    },
+                    MountItem::ViewStyle {
+                        id: 2,
+                        style: Box::new(style),
+                    },
+                ],
+            );
+            let view = view(&surface, 2);
+            let shown = |v: Option<f32>| {
+                view.state_mut().anim.transform[0] = v;
+                view.state().transform().map_or(1.0, |t| t.to_2d().0)
+            };
+            // At rest the scale is the style's own.
+            assert_eq!(shown(None), 0.7);
+            assert_eq!(shown(Some(1.0)), 1.0);
+            let frames = 5000;
+            let seen: HashSet<u32> = (0..frames)
+                .map(|i| {
+                    let v = 0.9 + 0.1 * i as f32 / frames as f32;
+                    let s = shown(Some(v));
+                    assert!((s - v).abs() <= 0.5 / SCALE_STEPS + f32::EPSILON);
+                    s.to_bits()
+                })
+                .collect();
+            assert!(seen.len() < frames / 20, "{} scales", seen.len());
+        });
     }
 
     #[test]

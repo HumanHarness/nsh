@@ -105,7 +105,12 @@ impl EventHook {
         }
         let listener = EVENT_HOOKS.with(|hooks| hooks.borrow().get(&self.id).cloned());
         if let Some(listener) = listener {
-            listener.post(payload);
+            // The hook goes when the listener is stopped or the editor is
+            // disposed; what was posted before is not delivered after.
+            let id = self.id;
+            listener.post_while(payload, move || {
+                EVENT_HOOKS.with(|hooks| hooks.borrow().contains_key(&id))
+            });
         }
     }
 }
@@ -803,6 +808,7 @@ impl RichEditorSession {
     /// change, from any source), `update`, `selectionUpdate`,
     /// `transaction`, `focus`, `blur`, `delete`. Returns a function that
     /// stops it; it also stops when what called `on` goes (a component).
+    /// A stopped listener is not called for what happened before either.
     #[overload(fn(event: RichRevisionEvent, listener: Callback<RichRevision>) -> Stop)]
     #[overload(fn(event: String, listener: Callback<JsonValue>) -> Stop)]
     pub(crate) fn on(&self, event: String, listener: Callback<JsonValue>) -> Result<Stop, String> {

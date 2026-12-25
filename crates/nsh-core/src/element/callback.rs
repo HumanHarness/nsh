@@ -40,6 +40,7 @@ pub trait CallbackHandle: std::any::Any {
 }
 
 type ArgsFn = Box<dyn for<'a> FnOnce(&'a dyn JsHost) -> Result<Vec<JsOwned<'a>>, PropError>>;
+type WantedFn = Box<dyn Fn() -> bool>;
 pub(crate) type ReplyFn = Box<dyn for<'a> FnOnce(Result<JsIn<'a>, Exception>)>;
 
 /// What a JS function threw ([`Callback::call_async_traced`]): its message
@@ -87,6 +88,9 @@ pub struct JsCall {
     settles: bool,
     /// The reply wants what was thrown whole ([`Exception::thrown`]).
     traced: bool,
+    /// Asked when the call's turn comes: whether to make it still
+    /// ([`Callback::post_while`]).
+    wanted: Option<WantedFn>,
 }
 
 impl JsCall {
@@ -103,7 +107,14 @@ impl JsCall {
             reply,
             settles,
             traced,
+            wanted: None,
         }
+    }
+
+    /// Whether to make the call, now that its turn has come: `false` once
+    /// what [`Callback::post_while`] was given says so.
+    pub fn wanted(&self) -> bool {
+        self.wanted.as_ref().is_none_or(|wanted| wanted())
     }
 
     /// The function to call.
@@ -277,6 +288,15 @@ impl<A: CallbackArgs + 'static, R: CallbackRet + 'static> Callback<A, R> {
     pub fn post(&self, args: A) {
         self.handle
             .post(JsCall::new(self.handle.clone(), args, None, false, false));
+    }
+
+    /// [`Callback::post`], unless `wanted` says no when the call's turn
+    /// comes: a listener stopped after an event was posted does not hear
+    /// that event.
+    pub fn post_while(&self, args: A, wanted: impl Fn() -> bool + 'static) {
+        let mut call = JsCall::new(self.handle.clone(), args, None, false, false);
+        call.wanted = Some(Box::new(wanted));
+        self.handle.post(call);
     }
 
     /// Calls the function in the next JS turn: its result (a promise it
