@@ -181,13 +181,10 @@ pub(crate) fn deleted(surface: &Rc<Surface>, view: &NshView) {
 /// has ended, its renderers and the device gone with it: the process may exit
 /// next, and unloads the GPU's driver under any thread still using it.
 pub(crate) fn clear(surface: &Surface) {
-    let views = {
-        let mut gpu = surface.gpu.borrow_mut();
-        gpu.shown.clear();
-        gpu.views.take()
-    };
-    // Joins the render thread, no borrow held.
-    drop(views);
+    let mut gpu = surface.gpu.borrow_mut();
+    gpu.shown.clear();
+    // Joins the render thread.
+    gpu.views = None;
 }
 
 /// Sizes the views, tells those out of sight; `true` when one wants a
