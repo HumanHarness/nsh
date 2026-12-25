@@ -453,7 +453,9 @@ impl<'a> GpuFrame<'a> {
     /// display frame): nothing encoded is submitted or shown, and
     /// [`Self::target`]'s contents are let go. `false` where the runtime
     /// cannot keep a frame (the web's canvas, which shows each frame asked
-    /// for): the renderer then draws the frame as usual.
+    /// for), and where no frame of this renderer at this size is on screen:
+    /// its first, one after the view had no area, one of another size. The
+    /// renderer then draws the frame as usual.
     pub fn keep(&mut self) -> bool {
         self.kept = self.keepable;
         self.kept
