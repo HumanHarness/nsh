@@ -121,6 +121,11 @@ nsh update-manifest *.tar.gz *.zip \
 Upload the archives, `latest.json` and `latest.json.sig` (with `--key`) as assets of the GitHub Release, or to your host
 next to each other. A release marked as a draft or prerelease on GitHub is not offered.
 
+An AppImage updates to an AppImage: `nsh package --target linux --format appimage` also writes
+`My-App-1.3.0-linux-x86_64.AppImage`. Pass it to `nsh update-manifest` with the archives and upload it with them. The
+app replaces the file the user downloaded, under the name the user gave it. A manifest without an AppImage offers the
+AppImage no update.
+
 On GitHub, replace `<tag>` with the release's tag. Apps read the manifest at
 `releases/latest/download/latest.json`, which follows the newest release. Relative archive URLs follow it too. An
 update checked just before the next release is published is then looked for in that release and fails to download.

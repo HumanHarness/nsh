@@ -273,6 +273,7 @@ pub(crate) fn copy_archive(
     }
     let extension = match archive.extension().and_then(|e| e.to_str()) {
         Some("zip") => "zip",
+        Some("AppImage") => "AppImage",
         _ => "tar.gz",
     };
     let release = out.join(platform_archive_name(
@@ -356,11 +357,15 @@ pub(crate) struct ManifestOptions<'a> {
     pub(crate) out: &'a Path,
 }
 
-/// The platform in an archive's name, after its version.
+/// The manifest's key of the archive named `file`: the platform in its name,
+/// after its version, and [`nsh_updater::APPIMAGE`] for an AppImage.
 fn archive_platform(file: &str, version: &str) -> Option<String> {
     let marker = format!("-{version}-");
     let start = file.rfind(&marker)? + marker.len();
     let rest = &file[start..];
+    if let Some(platform) = rest.strip_suffix(".AppImage") {
+        return (!platform.is_empty()).then(|| format!("{platform}{}", nsh_updater::APPIMAGE));
+    }
     let platform = rest
         .strip_suffix(".tar.gz")
         .or_else(|| rest.strip_suffix(".zip"))?;
@@ -556,7 +561,7 @@ pub(crate) fn manifest(options: ManifestOptions<'_>) -> anyhow::Result<()> {
             .with_context(|| format!("{} has no file name", archive.display()))?;
         let Some(platform) = archive_platform(file, version) else {
             bail!(
-                "{file}: expected <name>-{version}-<os>-<arch>.tar.gz or .zip, as `nsh package` names them"
+                "{file}: expected <name>-{version}-<os>-<arch>.tar.gz, .zip or .AppImage, as `nsh package` names them"
             );
         };
         let bytes = fs::read(archive).with_context(|| format!("read {}", archive.display()))?;
@@ -568,7 +573,13 @@ pub(crate) fn manifest(options: ManifestOptions<'_>) -> anyhow::Result<()> {
         asset.url = url;
         asset.sha256 = Some(nsh_updater::sha256(&bytes));
         asset.size = Some(bytes.len() as u64);
-        for previous in options.previous {
+        // An AppImage is compressed as a whole: a patch would be as large.
+        let previous = if platform.ends_with(nsh_updater::APPIMAGE) {
+            &[]
+        } else {
+            options.previous
+        };
+        for previous in previous {
             let Some(from) = previous_version(previous, &name, &platform) else {
                 continue;
             };
@@ -756,6 +767,10 @@ mod tests {
         assert_eq!(
             archive_platform("App-1.1.0-linux-x86_64.tar.gz", "1.2.0"),
             None
+        );
+        assert_eq!(
+            archive_platform("App-1.2.0-linux-x86_64.AppImage", "1.2.0").as_deref(),
+            Some("linux-x86_64-appimage")
         );
         assert_eq!(archive_platform("App-1.2.0-linux.dmg", "1.2.0"), None);
     }

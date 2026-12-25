@@ -906,6 +906,10 @@ pub struct Available {
     pub delta: Option<Delta>,
 }
 
+/// What follows [`platform`] in the manifest's key of an app's AppImage
+/// (`linux-x86_64-appimage`), beside the `.tar.gz` of the same machine.
+pub const APPIMAGE: &str = "-appimage";
+
 /// This machine's key in [`Manifest::platforms`]: `<os>-<arch>` on the
 /// desktop; `android`, `ios` or `harmonyos`, which update through a store or
 /// a page (HarmonyOS's Rust target counts as Linux: `target_env = "ohos"`).

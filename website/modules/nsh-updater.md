@@ -188,7 +188,8 @@ signature; its id and name may change), swaps it in and restarts the app as `App
 it, and the new version starts once it has exited. The promise settles only on failure, which leaves the installed app
 as it was: it rejects when nothing was downloaded or the app cannot be replaced.
 
-On Linux and macOS the whole directory or `.app` is replaced, keeping the name the user gave it; on Windows the files
+On Linux and macOS the whole directory or `.app` is replaced, keeping the name the user gave it, and an AppImage is
+replaced by the new AppImage in the same way; on Windows the files
 are replaced one by one and put back if one fails.
 
 ## installOnQuit

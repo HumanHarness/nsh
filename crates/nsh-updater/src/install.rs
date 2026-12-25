@@ -26,6 +26,10 @@
 //! ([`Installation::directory`]): the `nsh` distribution, which `nsh upgrade`
 //! replaces with a release's archive.
 //!
+//! An AppImage is one file, read-only while it runs: its update is the new
+//! AppImage ([`Installation::platform`]), renamed over the file the user
+//! keeps. What runs goes on from the old file until it exits.
+//!
 //! An app installed where the user cannot write (a system package) has no
 //! [`Installation::can_install`]: the app sends the user to the download.
 
@@ -119,8 +123,30 @@ fn is_process_confirmed_exited(pid: u32) -> bool {
 pub struct Installation {
     /// The directory or `.app` replaced.
     root: PathBuf,
-    /// The executable, under `root`.
+    /// The executable, under `root`; empty when `root` is an AppImage, the
+    /// executable itself.
     executable: PathBuf,
+}
+
+/// The AppImage file the program at `executable` runs from: `APPIMAGE`, when
+/// `executable` is in the directory the AppImage's runtime mounted (`APPDIR`).
+/// A program that an AppImage merely started inherits both variables and is
+/// not in that directory.
+fn appimage_of(executable: &Path) -> Option<PathBuf> {
+    if !cfg!(all(target_os = "linux", not(target_env = "ohos"))) {
+        return None;
+    }
+    // Resolved, as `executable` is: the temporary directory may be a link.
+    let mounted = std::fs::canonicalize(std::env::var_os("APPDIR")?).ok()?;
+    let image = PathBuf::from(std::env::var_os("APPIMAGE")?);
+    in_appimage(executable, &mounted, &image).then_some(image)
+}
+
+fn in_appimage(executable: &Path, mounted: &Path, image: &Path) -> bool {
+    mounted.is_absolute()
+        && executable.starts_with(mounted)
+        && image.is_absolute()
+        && image.is_file()
 }
 
 impl Installation {
@@ -133,7 +159,35 @@ impl Installation {
     pub fn current(id: &str, config: &[u8]) -> Option<Installation> {
         let executable = std::env::current_exe().ok()?;
         let executable = dunce_like(&executable);
-        Installation::of(&executable, id, config)
+        let installation = Installation::of(&executable, id, config)?;
+        Some(match appimage_of(&executable) {
+            Some(image) => Installation::appimage(image),
+            None => installation,
+        })
+    }
+
+    /// The AppImage at `image`, replaced by another one.
+    fn appimage(image: PathBuf) -> Installation {
+        Installation {
+            root: image,
+            executable: PathBuf::new(),
+        }
+    }
+
+    fn is_appimage(&self) -> bool {
+        self.executable.as_os_str().is_empty()
+    }
+
+    /// The app's key in [`crate::Manifest::platforms`]: [`crate::platform`],
+    /// with [`crate::APPIMAGE`] after it for an AppImage, which only another
+    /// AppImage can replace.
+    pub fn platform(&self) -> String {
+        let platform = crate::platform();
+        if self.is_appimage() {
+            format!("{platform}{}", crate::APPIMAGE)
+        } else {
+            platform
+        }
     }
 
     /// As [`Installation::current`], for the executable at `executable`.
@@ -258,6 +312,10 @@ impl Installation {
             target: self.root.clone(),
             executable: PathBuf::new(),
         };
+        if self.is_appimage() {
+            staged.new = stage_appimage(archive, &staged.scratch)?;
+            return Ok(staged);
+        }
         unpack(archive, &staged.scratch)?;
         staged.new = single_entry(&staged.scratch)?;
         staged.executable = self.check_new(&staged.new)?;
@@ -346,6 +404,13 @@ impl Staged {
     /// restart. The running app is left as it is.
     pub fn finish(self) -> Result<PathBuf, Error> {
         let Installation { root, executable } = &self.installation;
+        if self.installation.is_appimage() {
+            if !root.is_file() {
+                return Err(Error::Install("the AppImage was moved or deleted".into()));
+            }
+            fs::rename(&self.new, root)?;
+            return Ok(root.clone());
+        }
         if self.target != *root {
             // The next run, under the new name, would not know these.
             self.installation.remove_leftovers();
@@ -370,6 +435,26 @@ impl Drop for Staged {
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.scratch);
     }
+}
+
+/// Copies the AppImage at `archive` into `scratch`, on the volume of the one
+/// it replaces, runnable.
+fn stage_appimage(archive: &Path, scratch: &Path) -> Result<PathBuf, Error> {
+    // An ELF program, with the AppImage format's own mark (type 2) in the
+    // header's padding.
+    let mut head = [0u8; 11];
+    std::io::Read::read_exact(&mut fs::File::open(archive)?, &mut head)?;
+    if !head.starts_with(b"\x7fELF") || &head[8..] != b"AI\x02" {
+        return Err(Error::Install("not an AppImage".into()));
+    }
+    let new = scratch.join("new.AppImage");
+    fs::copy(archive, &new)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        fs::set_permissions(&new, fs::Permissions::from_mode(0o755))?;
+    }
+    Ok(new)
 }
 
 /// The executable of the app at `new`, relative to it: where the installed
@@ -696,6 +781,85 @@ mod tests {
     }
 
     const CONFIG: &[u8] = b"{config}";
+
+    /// A file an AppImage's mark makes one, holding `version`.
+    #[cfg(target_os = "linux")]
+    fn appimage(path: &Path, version: &str) {
+        fs::write(
+            path,
+            [b"\x7fELF\x02\x01\x01\0AI\x02", version.as_bytes()].concat(),
+        )
+        .unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn an_appimage_is_replaced_under_its_own_name() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = TempDir::new();
+        // The user renamed it, and the download has a name of its own.
+        let image = dir.path().join("my app.AppImage");
+        appimage(&image, "1.0.0");
+        let download = dir.path().join("download-ab");
+        appimage(&download, "1.1.0");
+        let installation = Installation::appimage(image.clone());
+        assert!(installation.can_install());
+        assert_ne!(installation.platform(), crate::platform());
+
+        let mut running = fs::File::open(&image).unwrap();
+        let staged = installation.stage(&download).unwrap();
+        assert!(fs::read(&image).unwrap().ends_with(b"1.0.0"));
+        assert_eq!(staged.finish().unwrap(), image);
+        assert!(fs::read(&image).unwrap().ends_with(b"1.1.0"));
+        assert_ne!(
+            fs::metadata(&image).unwrap().permissions().mode() & 0o111,
+            0
+        );
+        // What runs keeps the file it was started from.
+        let mut old = Vec::new();
+        std::io::Read::read_to_end(&mut running, &mut old).unwrap();
+        assert!(old.ends_with(b"1.0.0"));
+        let left: Vec<_> = fs::read_dir(dir.path()).unwrap().flatten().collect();
+        assert_eq!(left.len(), 2, "{left:?}");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn an_appimage_takes_nothing_but_an_appimage() {
+        let dir = TempDir::new();
+        let image = dir.path().join("App.AppImage");
+        appimage(&image, "1.0.0");
+        let download = dir.path().join("download-ab");
+        fs::write(&download, b"\x1f\x8b, the .tar.gz of the same version").unwrap();
+        assert!(
+            Installation::appimage(image.clone())
+                .stage(&download)
+                .is_err()
+        );
+        assert!(fs::read(&image).unwrap().ends_with(b"1.0.0"));
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 2);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn only_a_program_inside_the_appimage_is_the_appimages() {
+        let dir = TempDir::new();
+        let image = dir.path().join("App.AppImage");
+        appimage(&image, "1.0.0");
+        let mounted = Path::new("/tmp/.mount_App");
+        assert!(in_appimage(
+            &mounted.join("usr/lib/app/App"),
+            mounted,
+            &image
+        ));
+        // Another NSH app, started from this one's environment.
+        assert!(!in_appimage(Path::new("/opt/other/Other"), mounted, &image));
+        assert!(!in_appimage(
+            &mounted.join("App"),
+            mounted,
+            &dir.path().join("gone")
+        ));
+    }
 
     /// A package of `id`, version `version`, under `dir/name`.
     fn package(dir: &Path, name: &str, id: &str, version: &str) -> (PathBuf, PathBuf) {

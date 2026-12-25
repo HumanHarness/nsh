@@ -2846,6 +2846,13 @@ fn package_linux(
         crate::android::Format::Appimage => {
             let step = ui::Step::start(format!("making the AppImage of {name}"));
             let image = crate::linux_store::appimage(&dir, options.out, &store_app)?;
+            crate::updater::copy_archive(
+                config,
+                name,
+                &nsh_updater::platform(),
+                &image,
+                options.out,
+            )?;
             step.done(format!("packaged {}", ui::path(&image)));
         }
         crate::android::Format::Flatpak => {
