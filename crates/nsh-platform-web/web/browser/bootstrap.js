@@ -4423,6 +4423,7 @@
 				...point(changed[0]),
 				touches: down.map(point),
 				changedTouches: changed.map(point),
+				modifiers: touch.modifiers,
 				stopped: false,
 				stopPropagation() {
 					this.stopped = true;

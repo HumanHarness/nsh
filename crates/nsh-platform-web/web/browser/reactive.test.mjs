@@ -417,6 +417,22 @@ test("discarded signal cycles are collected without disposing the app", { skip: 
 });
 
 
+test("a canDrop that reaches its node does not keep it", { skip: !path || !global.gc }, async () => {
+  const { dom, close } = await fixture();
+  const target = () => {
+    const node = dom.rt.element("view");
+    dom.rt.prop(node, "canDrop", () => node !== null);
+    return node;
+  };
+  // The ops wait here with the props in them, as the core holds a view's until its release.
+  const gone = new WeakRef(target());
+  const kept = target();
+  for (let i = 0; i < 30; i++) { await new Promise(resolve => setTimeout(resolve, 5)); global.gc(); }
+  assert.equal(gone.deref(), undefined);
+  assert.ok(kept);
+  close();
+});
+
 test("class cycles collect, escaped callbacks stay live, and old callbacks are inert after remount", { skip: !path || !global.gc }, async () => {
   let f = await fixture();
   let modules = f.modules();
@@ -1645,6 +1661,7 @@ test("native touch payloads keep each point's pointer type, pressure and tilt", 
     const pointers = [["mouse", 0.5, 0, 0], ["pen", 0.25, 30, -15], ["touch", 0.5, 0, 0]];
     assert.deepEqual(f.touchEvents(), pointers.map(([pointerType, pressure, tiltX, tiltY]) => ({
       phase: "move", timestamp: 10, activated: undefined,
+      modifiers: { control: false, alt: false, shift: false, platform: false, altGraph: false },
       points: [{ identifier: 1, target: 2, path: [2, 1], pageX: 30, pageY: 40, locationX: 3, locationY: 4, changed: true, timestamp: 10, pointerType, pressure, tiltX, tiltY, eraser: false, barrel: false, coalesced: [] }],
     })));
   } finally { f.close(); }
