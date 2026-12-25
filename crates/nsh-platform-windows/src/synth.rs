@@ -108,6 +108,9 @@ pub(crate) fn pointer_clicks(
             clicks,
         },
     );
+    if kind == PointerKind::Move && held != 0 {
+        surface.drag_moved();
+    }
 }
 
 /// The window of another module that has the keyboard focus (a web view's
