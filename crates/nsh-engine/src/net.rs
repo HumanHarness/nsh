@@ -29,8 +29,9 @@ use std::{
     time::Duration,
 };
 
+use nsh_core::access::is_loopback;
 use ureq::{
-    Agent, ResponseExt, SendBody, http,
+    Agent, Proxy, ResponseExt, SendBody, http,
     unversioned::{
         resolver::DefaultResolver,
         transport::{
@@ -54,18 +55,28 @@ const MAX_REDIRECTS: u32 = 20;
 /// system HTTP stack would share it.
 pub fn network() -> Arc<dyn Network> {
     static NETWORK: OnceLock<Arc<UreqNetwork>> = OnceLock::new();
-    NETWORK.get_or_init(|| Arc::new(UreqNetwork::new())).clone()
+    NETWORK
+        .get_or_init(|| Arc::new(UreqNetwork::new(Proxy::try_from_env())))
+        .clone()
 }
 
-/// `fetch` on two ureq agents: one follows redirects, one hands on the 3xx
-/// response (`redirect: "manual"`).
+/// `fetch` on ureq agents: those through the environment's proxy, and those
+/// that go straight to a server on this device ([`is_loopback`]), which a
+/// proxy cannot reach. The request's own URL picks; redirects stay with it.
 struct UreqNetwork {
+    proxied: Agents,
+    direct: Agents,
+}
+
+/// One follows redirects, one hands on the 3xx response (`redirect:
+/// "manual"`).
+struct Agents {
     follow: Agent,
     manual: Agent,
 }
 
-impl UreqNetwork {
-    fn new() -> Self {
+impl Agents {
+    fn new(proxy: Option<Proxy>) -> Self {
         let agent = |redirects| {
             let config = Agent::config_builder()
                 .http_status_as_error(false)
@@ -74,6 +85,7 @@ impl UreqNetwork {
                         .root_certs(ureq::tls::RootCerts::PlatformVerifier)
                         .build(),
                 )
+                .proxy(proxy.clone())
                 .max_redirects(redirects)
                 .max_redirects_will_error(false)
                 .timeout_connect(Some(Duration::from_secs(30)))
@@ -88,12 +100,26 @@ impl UreqNetwork {
     }
 }
 
+impl UreqNetwork {
+    fn new(proxy: Option<Proxy>) -> Self {
+        Self {
+            proxied: Agents::new(proxy),
+            direct: Agents::new(None),
+        }
+    }
+}
+
 impl Network for UreqNetwork {
     fn fetch(&self, request: HttpRequest, events: FetchEvents) -> Box<dyn FetchTask> {
-        let agent = if request.follow_redirects {
-            self.follow.clone()
+        let agents = if is_loopback(&request.url) {
+            &self.direct
         } else {
-            self.manual.clone()
+            &self.proxied
+        };
+        let agent = if request.follow_redirects {
+            agents.follow.clone()
+        } else {
+            agents.manual.clone()
         };
         let control = Arc::new(Control::default());
         let (body_tx, body_rx) = match request.body {
@@ -579,6 +605,37 @@ mod tests {
             panic!("no head")
         };
         (head, body(rx))
+    }
+
+    #[test]
+    fn a_server_on_this_device_is_reached_past_the_proxy() {
+        let asked = Arc::new(AtomicUsize::new(0));
+        let proxy = serve({
+            let asked = asked.clone();
+            move |s, _, _| {
+                asked.fetch_add(1, Ordering::SeqCst);
+                respond(s, "502 Bad Gateway", b"");
+            }
+        });
+        let network = UreqNetwork::new(Some(Proxy::new(&proxy).expect("proxy")));
+        let status = |url: &str| {
+            let (tx, rx) = channel();
+            let _task = network.fetch(
+                request("GET", url),
+                Box::new(move |e| {
+                    let _ = tx.send(e);
+                }),
+            );
+            match next(&rx) {
+                FetchEvent::Head(head) => Some(head.status),
+                _ => None,
+            }
+        };
+        let base = serve(|s, _, _| respond(s, "200 OK", b""));
+        assert_eq!(status(&base), Some(200));
+        assert_eq!(asked.load(Ordering::SeqCst), 0);
+        status("http://nsh.invalid/");
+        assert_eq!(asked.load(Ordering::SeqCst), 1, "others go through it");
     }
 
     fn values<'a>(headers: &'a [(String, String)], name: &str) -> Vec<&'a str> {

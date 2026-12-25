@@ -965,17 +965,6 @@ fn cancelling_a_running_decode_allows_it_to_finish() {
     completed.recv_timeout(Duration::from_secs(5)).unwrap();
 }
 
-#[cfg(feature = "loader")]
-#[test]
-fn loopback_urls_skip_the_environment_proxy() {
-    use super::http::is_loopback;
-    assert!(is_loopback("http://127.0.0.1:8790/assets/logo.svg"));
-    assert!(is_loopback("http://localhost:8790/assets/a.ttf"));
-    assert!(is_loopback("http://[::1]:8790/assets/a.png"));
-    assert!(!is_loopback("http://10.0.0.2:8790/assets/a.png"));
-    assert!(!is_loopback("https://pbs.twimg.com/media/a?format=jpg"));
-}
-
 /// The loader's own downloads (ureq) end at a redirect the app may not load
 /// without requesting it, and the disk cache's copy of the URL goes: a
 /// server on this machine redirects a granted URL to a host the app is not
