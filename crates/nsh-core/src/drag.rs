@@ -18,7 +18,7 @@ use std::{any::Any, fmt, rc::Rc, sync::Arc};
 
 use crate::{
     JsonValue,
-    element::{Callback, JsHost, JsIn, JsOwned, JsValue, PropError, TsTypes},
+    element::{Callback, CallbackHandle, JsHost, JsIn, JsOwned, JsValue, PropError, TsTypes},
     geometry::{Point, Points, Size},
 };
 
@@ -117,6 +117,16 @@ impl CanDrop {
     /// The app's JS function.
     pub(crate) fn js(f: Callback<DragValue, bool>) -> Self {
         Self(Asked::Js(f))
+    }
+
+    /// What keeps the app's JS function (none for a Rust one), for the
+    /// renderers: the function goes with the node it is on.
+    #[doc(hidden)]
+    pub fn handle(&self) -> Option<&Rc<dyn CallbackHandle>> {
+        match &self.0 {
+            Asked::Rust(_) => None,
+            Asked::Js(f) => Some(f.handle()),
+        }
     }
 
     /// Asks whether it takes `value`.

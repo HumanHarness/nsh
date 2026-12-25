@@ -158,11 +158,7 @@ impl Drop for ClassObject {
         // they are released first: its drop calling or posting one finds
         // it gone instead of a freed function.
         if Rc::strong_count(&self.instance) == 1 {
-            self.instance.trace(&mut Tracer::new(&mut |handle| {
-                if let Some(callback) = (handle as &dyn Any).downcast_ref::<JsCallback>() {
-                    callback.release();
-                }
-            }));
+            self.instance.trace(&mut Tracer::new(&mut release_callback));
         }
     }
 }
@@ -176,9 +172,7 @@ impl Trace for ClassObject {
             return;
         }
         self.instance.trace(&mut Tracer::new(&mut |handle| {
-            if let Some(callback) = (handle as &dyn Any).downcast_ref::<JsCallback>()
-                && let Some(v) = callback.peek()
-            {
+            if let Some(v) = peek_callback(handle) {
                 mark(v);
             }
         }));
@@ -1464,6 +1458,20 @@ impl JsCallback {
     }
 }
 
+/// The function `handle` keeps, for the collector: what owns the callback
+/// marks it (nothing while the table is busy).
+pub(crate) fn peek_callback(handle: &dyn CallbackHandle) -> Option<Raw> {
+    (handle as &dyn Any).downcast_ref::<JsCallback>()?.peek()
+}
+
+/// Lets go of the function `handle` keeps, as its owner is finalized: a
+/// call Rust makes after finds it gone instead of a freed function.
+pub(crate) fn release_callback(handle: &dyn CallbackHandle) {
+    if let Some(callback) = (handle as &dyn Any).downcast_ref::<JsCallback>() {
+        callback.release();
+    }
+}
+
 impl Drop for JsCallback {
     fn drop(&mut self) {
         self.release();
@@ -1728,6 +1736,9 @@ pub(crate) fn host_outside_calls<'a>(cx: Ctx) -> CallHost<'a> {
 /// (a promise's, when it settles) or the message of what it threw; without
 /// a reply, what it throws is reported as uncaught.
 pub(crate) fn run_call(cx: Ctx, mut call: JsCall) {
+    if !call.wanted() {
+        return;
+    }
     let callback = call.callback().clone();
     let function = (callback.as_ref() as &dyn Any)
         .downcast_ref::<JsCallback>()
