@@ -165,19 +165,23 @@ fn command(exe: &Path) -> io::Result<String> {
 /// Whether `command` starts `exe`: its program, quoted or up to the first
 /// space, is the same path, compared as Windows compares paths (case and
 /// separators aside).
-fn names(command: &str, exe: &Path) -> bool {
+pub(crate) fn names(command: &str, exe: &Path) -> bool {
+    same_path(program(command), exe)
+}
+
+/// The program `command` starts: quoted, or up to the first space.
+pub(crate) fn program(command: &str) -> &Path {
     let command = command.trim_start();
-    let program = match command.strip_prefix('"') {
+    Path::new(match command.strip_prefix('"') {
         Some(rest) => rest.split('"').next().unwrap_or(rest),
         None => command.split([' ', '\t']).next().unwrap_or(command),
-    };
-    same_path(Path::new(program), exe)
+    })
 }
 
 /// Whether `a` and `b` are the same path to Windows (case, separators and a
 /// verbatim `\\?\` or `\\?\UNC\` prefix aside); one that is not Unicode is
 /// no path a command names (see [`command`]).
-fn same_path(a: &Path, b: &Path) -> bool {
+pub(crate) fn same_path(a: &Path, b: &Path) -> bool {
     let plain = |p: &Path| -> Option<String> {
         let s = p.to_str()?.replace('/', "\\").to_lowercase();
         Some(match s.strip_prefix(r"\\?\unc\") {
@@ -246,7 +250,7 @@ fn read(key: &str, name: &str, flags: REG_ROUTINE_FLAGS) -> io::Result<Option<Ve
 /// String value `name` of `key`: a `REG_SZ`, or a `REG_EXPAND_SZ` with its
 /// environment variables expanded (`RegGetValueW` expands it unless told
 /// not to).
-fn read_string(key: &str, name: &str) -> io::Result<Option<String>> {
+pub(crate) fn read_string(key: &str, name: &str) -> io::Result<Option<String>> {
     Ok(read(key, name, RRF_RT_REG_SZ)?.map(|bytes| {
         let units: Vec<u16> = bytes
             .as_chunks::<2>()
@@ -267,7 +271,7 @@ fn read_binary(key: &str, name: &str) -> io::Result<Option<Vec<u8>>> {
 }
 
 /// Sets string value `name` of `key`, making the key when missing.
-fn write_string(key: &str, name: &str, value: &str) -> io::Result<()> {
+pub(crate) fn write_string(key: &str, name: &str, value: &str) -> io::Result<()> {
     let data: Vec<u16> = value.encode_utf16().chain(Some(0)).collect();
     // SAFETY: valid strings, and `data` with its length in bytes.
     let code = unsafe {

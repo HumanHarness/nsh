@@ -35,6 +35,7 @@ mod box_none;
 mod canvas;
 mod chrome;
 mod compose;
+mod copies;
 mod decor;
 #[cfg(feature = "dev")]
 pub mod dev;

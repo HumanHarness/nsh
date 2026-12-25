@@ -247,8 +247,18 @@ fn notifier() -> Option<Result<ToastNotifier>> {
 }
 
 /// Registers the app's id for the current user; again on each run that needs
-/// it, as the executable may have moved.
+/// it, as the executable may have moved. Another copy of the app that holds
+/// it keeps it ([`crate::copies`]): this one's toasts show under that
+/// registration, and it hears their presses while it runs ([`start`]).
 fn register(id: &str, name: &str) -> Result<()> {
+    let exe = std::env::current_exe().map_err(|_| windows::core::Error::from_thread())?;
+    let server_key = format!(
+        "{}\\LocalServer32",
+        windows_registry::class_registry_key(id)
+    );
+    if !crate::copies::takes(id, crate::linking::read_value(&server_key).as_deref(), &exe) {
+        return Ok(());
+    }
     let class = windows_registry::class_key(id);
     let app_key = windows_registry::app_key(id);
     set_value(&app_key, Some("DisplayName"), name)?;
@@ -263,12 +273,8 @@ fn register(id: &str, name: &str) -> Result<()> {
             .unwrap_or_default(),
     )?;
     if !cfg!(feature = "dev") {
-        let exe = std::env::current_exe().map_err(|_| windows::core::Error::from_thread())?;
         set_value(
-            &format!(
-                "{}\\LocalServer32",
-                windows_registry::class_registry_key(id)
-            ),
+            &server_key,
             None,
             &format!("\"{}\" {ACTIVATED_ARG}", exe.display()),
         )?;
