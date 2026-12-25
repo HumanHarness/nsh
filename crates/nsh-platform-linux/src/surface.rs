@@ -724,6 +724,7 @@ impl Surface {
         crate::window::clear(self);
         self.mounter.borrow_mut().clear();
         self.native.clear();
+        crate::gpu::clear(self);
         *self.anim.borrow_mut() = UiAnimation::default();
         self.nav.borrow_mut().reset();
         crate::input::reset(self);
