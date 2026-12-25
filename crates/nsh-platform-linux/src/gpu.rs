@@ -270,7 +270,7 @@ fn start(surface: &Surface) {
         if surface.gpu.borrow().ticking.as_ref() != Some(view) {
             return glib::ControlFlow::Break;
         }
-        if frame(&surface, view, clock) {
+        if frame(&surface, clock) {
             return glib::ControlFlow::Continue;
         }
         // Clear `ticking_active` first, then re-check once to close the Dekker
@@ -340,7 +340,7 @@ fn target_at(
 
 /// One frame of the clock: asks for the frames due, shows those done,
 /// reports the events; whether to tick again.
-fn frame(surface: &Rc<Surface>, view: &NshView, clock: &gdk::FrameClock) -> bool {
+fn frame(surface: &Rc<Surface>, clock: &gdk::FrameClock) -> bool {
     sync(surface);
     let mut new = Vec::new();
     let events = {
@@ -350,13 +350,17 @@ fn frame(surface: &Rc<Surface>, view: &NshView, clock: &gdk::FrameClock) -> bool
             return false;
         };
         #[cfg(feature = "shader")]
-        let presentation = gpu
-            .presentation
-            .get_or_insert_with(|| crate::presentation::Presentation::new(&view.display()));
+        let view = gpu.ticking.as_ref();
+        #[cfg(feature = "shader")]
+        if gpu.presentation.is_none() {
+            gpu.presentation = view.map(|v| crate::presentation::Presentation::new(&v.display()));
+        }
+        #[cfg(feature = "shader")]
+        let mut presentation = gpu.presentation.as_mut().and_then(Option::as_mut);
         #[cfg(feature = "shader")]
         let began = glib::monotonic_time();
         #[cfg(feature = "shader")]
-        let told = presentation.as_mut().and_then(|p| p.next(began));
+        let told = presentation.as_deref_mut().and_then(|p| p.next(began));
         #[cfg(not(feature = "shader"))]
         let told = None;
         let display = match told {
@@ -372,7 +376,7 @@ fn frame(surface: &Rc<Surface>, view: &NshView, clock: &gdk::FrameClock) -> bool
         #[cfg(feature = "shader")]
         if !new.is_empty()
             && let Some(presentation) = presentation
-            && let Some(window) = view.native().and_then(|native| native.surface())
+            && let Some(window) = view.and_then(|view| view.native()?.surface())
         {
             presentation.ask(&window, began);
         }
