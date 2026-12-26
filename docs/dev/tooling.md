@@ -895,8 +895,9 @@ platform shows moves it to a frame after the last (`nsh_core::time::FRAME`, 1/60
 engine moves it (`Driver::advance` with `frames`) the frames the app waits for run on the way, a frame apart, as a
 headless display's do; the platform's own animations run in real time, as do stubbed responses' delays (the test's
 side holds them, outside the app's clock). While a test holds the clock (`Scene::clock_held`) the agent's waits move it no more, and settling does not wait for the animations, which stand: on Windows the
-surface times them by the engine's clock meanwhile (`Surface::clock`), and lets them go on from where they stood once
-the hold ends (`Model::take_release`); the other platforms answer `clock.pause` with an error. `open`'s locale, reduced motion and safe area, when it gives them (a
+surface times them by the engine's clock from the first hold on (`Surface::clock`, `Model::hold`), also once the hold
+ends: each display frame an animation runs in then moves the engine's clock, whether the app asked for it or not
+(`Surface::moves_clock`), so the app and its animations read one time however late the frames come; the other platforms answer `clock.pause` with an error. `open`'s locale, reduced motion and safe area, when it gives them (a
 default value too: `Launch` keeps them optional, so a test's `reducedMotion: false` or zero insets hold on a device
 set otherwise), and its text size (`TestEnvironment::font_scale`, 1 unless the test gives one, none
 with `--attach`, so a desktop's text size setting does not change a test's layout), reach the

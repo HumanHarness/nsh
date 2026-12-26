@@ -1,6 +1,6 @@
 // A held clock (`clock.pause()`): what takes time stands until the test moves
 // the clock, and goes on from where it stood once the test lets go. Headless,
-// and on Windows, whose animations are timed by the held clock.
+// and on Windows, whose animations are timed by the clock once it was held.
 import { expect, open, test } from "nsh/test";
 
 type App = Awaited<ReturnType<typeof open>>;
@@ -50,12 +50,9 @@ test("after resume the animation goes on from where it stood, and the frames com
   await app.clock!.runFor(120);
   app.clock!.resume();
   await app.waitUntil(() => number(app, "Ended ") >= 0, { timeout: 5000 });
-  // Not at once: the time it had left (180 ms) ran. A real platform times the
-  // animation by the clock, and the app's clock moves a frame's time per
-  // display frame meanwhile: a frame that comes late around the resume costs
-  // it one of those (a Windows runner: 283). At once would be where it stood,
-  // 120, a frame later at most.
-  expect(number(app, "Ended ")).toBeGreaterThanOrEqual(250);
+  // Not at once: the time it had left (180 ms) ran, on the clock the page
+  // reads, however late the frames came.
+  expect(number(app, "Ended ")).toBeGreaterThanOrEqual(285);
   // By itself again, with the display's frames.
   const frames = number(app, "Frames ");
   await app.wait(120);
