@@ -44,6 +44,11 @@ handle) and `crates/nsh-engine/src/gpu.rs` (the runtime) are the reference; this
   Callbacks registered via `GpuFrame::on_gpu_done` run via `wgpu::Queue::on_submitted_work_done`, and the render thread
   polls with bounded exponential backoff while any are pending (until all complete or the device is lost) so they fire
   even after the display clock pauses.
+  With no view for `KEEP_DEVICE` (30 s: the window went to the tray, the page with the view was left) the render thread
+  lets go of the device and waits for the next view, which opens another. A device holds more than its views made: wgpu
+  never gives back a command encoder, and on Direct3D 12 each keeps the memory of the largest frame it recorded, hundreds
+  of MB for a heavy one. A renderer gets the device in `prepare`, so an app that keeps a clone of it past its renderers
+  keeps all of that too.
   When the app stops, each backend drops its `GpuViews`, which waits for the render thread to end with its renderers
   and device: the process may exit next, and a renderer's own threads must not be using the GPU then.
 
