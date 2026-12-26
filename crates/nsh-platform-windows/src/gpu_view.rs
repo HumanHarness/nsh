@@ -248,8 +248,10 @@ fn sync(surface: &Rc<Surface>, sight: bool) -> bool {
         };
         for view in shown.iter() {
             // A nested message loop (the render thread's wake) can run while
-            // an outer call holds a view's state: it is sized next time.
+            // an outer call holds a view's state: it is sized next time, and
+            // one that may be out of sight is looked for again ([`reveal`]).
             let Some((id, size)) = view.try_state().map(|s| (s.id, s.frame.size)) else {
+                hidden |= sight;
                 continue;
             };
             views.set_size(id, size, scale);
@@ -597,6 +599,36 @@ mod tests {
             "clipped to the view's rounded corners"
         );
         assert_ne!(pixel(&surface, (60, 25)), red, "nothing outside its box");
+
+        // Hidden, and looked for while an outer call holds its state: it
+        // renders again once it shows.
+        let prop = [(Arc::<str>::from("any"), Some(JsonValue::from(1)))];
+        view.state_mut().style.hidden = true;
+        assert!(props(&surface, &view, &prop));
+        surface.step_frame_clients_at(t);
+        t += 1.0 / 60.0;
+        {
+            let _held = view.state_mut();
+            reveal();
+        }
+        ready(&surface);
+        surface.take_events();
+        view.state_mut().style.hidden = false;
+        let start = Instant::now();
+        loop {
+            reveal();
+            surface.step_frame_clients_at(t);
+            t += 1.0 / 60.0;
+            ready(&surface);
+            if drawn(&surface.take_events()) {
+                break;
+            }
+            assert!(
+                start.elapsed() < Duration::from_secs(10),
+                "a view in sight again renders"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
 
         apply(&surface, &[MountItem::Delete { id }]);
         assert!(!has(&surface, id));
