@@ -840,6 +840,9 @@ struct RenderView {
     scale: f32,
     /// Something changed since its last frame.
     dirty: bool,
+    /// The size of the frame its renderer submitted last, the one it can
+    /// keep. `None` before its first and once the view was cleared.
+    submitted: Option<(u32, u32)>,
     /// Android: the window its frames are presented to, kept alive while
     /// the surface made on it lives ([`Drop`]).
     #[cfg(target_os = "android")]
@@ -1080,10 +1083,12 @@ fn apply(
                 pixels: (0, 0),
                 scale: 1.0,
                 dirty: true,
+                submitted: None,
                 #[cfg(target_os = "android")]
                 window: None,
             });
             view.renderer = renderer;
+            view.submitted = None;
             view.made = Instant::now();
             view.dirty = true;
             view.shared.external_dirty.store(false, Ordering::Release);
@@ -1139,6 +1144,7 @@ fn apply(
         Command::Surfaces(id, on) => {
             if let Some(view) = views.get_mut(&id) {
                 view.shared.frames().target.show_on_surfaces(on);
+                view.submitted = None;
                 view.dirty = true;
                 view.update_due();
             }
@@ -1212,6 +1218,7 @@ fn render(
         }
         let mut frames = view.shared.frames();
         frames.target.clear_frame();
+        view.submitted = None;
         let cleared = frames.presentation == Presentation::Frame;
         if cleared {
             frames.presentation = Presentation::ClearPending;
@@ -1297,10 +1304,10 @@ fn render(
     if let Some(display) = display {
         parts = parts.refresh_period(display.period);
     }
-    // Android presents a window's texture once acquired: a frame there is
-    // always drawn.
-    #[cfg(not(target_os = "android"))]
-    {
+    // Only a frame of its own at this size stands for the one asked now: a
+    // view cleared as it collapsed shows none. Android presents a window's
+    // texture once acquired: a frame there is always drawn.
+    if cfg!(not(target_os = "android")) && view.submitted == Some((width, height)) {
         parts = parts.keepable();
     }
     let mut gpu_frame = GpuFrame::new(parts);
@@ -1314,6 +1321,7 @@ fn render(
         shared.asked = display.map(|d| d.n);
         shared.target.submit(&device.queue, destination, encoder);
         drop(shared);
+        view.submitted = Some((width, height));
         if let Some(guard) = &device.vulkan_guard {
             guard.note_frame_succeeded();
         }
@@ -1582,6 +1590,53 @@ mod tests {
             f.rows().flatten().copied().take(4).collect::<Vec<_>>()
         });
         assert_eq!(first.as_deref(), Some(&[255, 0, 0, 255][..]));
+    }
+
+    /// A renderer that keeps its frame whenever it can draws again where no
+    /// frame of its own at this size is on screen: a view collapsed and
+    /// shown again, one of another size, one given another renderer.
+    #[test]
+    fn a_frame_is_kept_only_while_one_of_its_size_is_on_screen() {
+        let shown = Arc::new(Mutex::new(Vec::new()));
+        let source = || {
+            let told = shown.clone();
+            nsh_gpu::renderer_source(move || Keeper {
+                keep: true,
+                shown: told.clone(),
+            })
+        };
+        let drawn = || shown.lock().unwrap().len();
+        let mut views = GpuViews::new(PixelFormat::Rgba);
+        views.set(1, Some(source()));
+        views.set_size(1, size(px(2.0), px(2.0)), 1.0);
+        if !wait_for_frame(&mut views) {
+            return; // No GPU here.
+        }
+        assert_eq!(drawn(), 1);
+
+        views.set_size(1, size(px(2.0), px(0.0)), 1.0);
+        assert!(wait_for_frame(&mut views), "the clear is told");
+        assert_eq!(views.with_frame(1, |f| f.width), Some(0));
+        views.set_size(1, size(px(2.0), px(2.0)), 1.0);
+        assert!(wait_for_frame(&mut views), "a frame after the collapse");
+        assert_eq!(drawn(), 2);
+
+        views.set_size(1, size(px(4.0), px(4.0)), 1.0);
+        assert!(wait_for_frame(&mut views), "a frame of the new size");
+        assert_eq!(views.with_frame(1, |f| (f.width, f.height)), Some((4, 4)));
+        assert_eq!(drawn(), 3);
+
+        views.set(1, Some(source()));
+        assert!(wait_for_frame(&mut views), "the new renderer's frame");
+        assert_eq!(drawn(), 4);
+
+        // Nothing of this happened: the frame stays.
+        views.set_props(1, &[("keep".into(), Some(JsonValue::from(true)))]);
+        while views.wants_frame() {
+            views.tick(|_| {});
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert_eq!(drawn(), 4);
     }
 
     #[test]

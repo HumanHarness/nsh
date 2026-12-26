@@ -78,6 +78,8 @@ handle) and `crates/nsh-engine/src/gpu.rs` (the runtime) are the reference; this
   Nothing is submitted, `SharedFrames::asked` is left as it was, and the tick collects nothing new, so a kept frame
   costs a render-thread round and no GPU work. Android presents a window texture once acquired and the web's canvas
   shows each texture asked for, so neither is keepable: `keep` answers `false` and the renderer draws.
+  `keep` also answers `false` where no frame of the renderer at this size is on screen: its first frame, the first
+  after the view had no area (its frame was cleared), and one of another size (`RenderView::submitted`).
 
 ## External wake and completion callbacks
 
