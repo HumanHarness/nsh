@@ -247,9 +247,9 @@ impl Shared {
 struct SharedFrames {
     target: FrameTarget,
     presentation: Presentation,
-    /// When the display frame of the tick that asked for the newest frame
-    /// submitted reaches the screen (none: the tick had no display timing).
-    asked: Option<Instant>,
+    /// The display frame of the tick that asked for the newest frame
+    /// submitted ([`Display::n`]; none: the tick had no display timing).
+    asked: Option<u64>,
     /// Display frames between the tick that asks for a frame and the tick
     /// that shows it, as the last frame collected took ([`Lag`]).
     lag: Lag,
@@ -258,7 +258,10 @@ struct SharedFrames {
 /// Display frames between the tick that asks for a frame and the tick that
 /// shows it: the render thread renders after the tick asking, and the
 /// frame is collected by a later one once the GPU is done (one, unless the
-/// GPU or the renderer took longer).
+/// GPU or the renderer took longer). Counted in the display frames that had
+/// a tick, not in time: a tick that comes late (the compositor or the main
+/// thread was held up) shows a frame late that was ready long before, and
+/// says nothing of the next.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Lag(u32);
 
@@ -273,15 +276,13 @@ impl Default for Lag {
 const MAX_LAG: u32 = 4;
 
 impl Lag {
-    /// The lag of a frame asked by a tick whose display frame reaches the
-    /// screen at `asked` and shown by one whose reaches it at `shown`.
-    fn of(asked: Instant, shown: Instant, period: Duration) -> Option<Self> {
-        if period.is_zero() {
-            return None;
-        }
-        let frames = shown.checked_duration_since(asked)?.as_secs_f64() / period.as_secs_f64();
-        let frames = frames.round() as u32;
-        (frames <= MAX_LAG).then_some(Self(frames))
+    /// The lag of a frame asked by the display frame `asked` and shown by
+    /// the one `shown` ([`Display::n`]). A second tick in the refresh the
+    /// frame was asked at may show it at once, which says nothing of the
+    /// next: the first display frame to show that is the one after it.
+    fn of(asked: u64, shown: u64) -> Option<Self> {
+        let frames = u32::try_from(shown.checked_sub(asked)?).ok()?;
+        (1..=MAX_LAG).contains(&frames).then_some(Self(frames))
     }
 }
 
@@ -291,6 +292,8 @@ impl Lag {
 struct Display {
     shown: Instant,
     period: Duration,
+    /// Which display frame it is, counted from the first told.
+    n: u64,
 }
 
 /// Lag can shrink by several refreshes in one tick. Two successive
@@ -472,6 +475,9 @@ pub struct GpuViews {
     display: Option<Display>,
     /// [`KEEP_DEVICE`]; tests wait less.
     keep_device: Duration,
+    /// The display frames told so far, and when the last is shown.
+    displays: u64,
+    last_shown: Option<Instant>,
 }
 
 impl GpuViews {
@@ -495,6 +501,8 @@ impl GpuViews {
             vulkan_guard,
             display: None,
             keep_device: KEEP_DEVICE,
+            displays: 0,
+            last_shown: None,
         }
     }
 
@@ -679,7 +687,17 @@ impl GpuViews {
     /// (`GpuFrame::shown_at`). A tick without it (off the display's clock,
     /// or a backend that cannot tell) measures nothing and tells nothing.
     pub fn set_display(&mut self, shown: Instant, period: Duration) {
-        self.display = Some(Display { shown, period });
+        // Another tick for the refresh of the last one counts no more.
+        let next = (self.last_shown).is_none_or(|last| shown > last + period / 2);
+        if next {
+            self.displays += 1;
+            self.last_shown = Some(shown);
+        }
+        self.display = Some(Display {
+            shown,
+            period,
+            n: self.displays,
+        });
     }
 
     /// Asks the render thread for the frames due, and collects the frames
@@ -702,7 +720,7 @@ impl GpuViews {
                         frames.presentation = Presentation::Frame;
                         // How many display frames this one took to be shown.
                         if let (Some(asked), Some(display)) = (frames.asked, display)
-                            && let Some(lag) = Lag::of(asked, display.shown, display.period)
+                            && let Some(lag) = Lag::of(asked, display.n)
                         {
                             frames.lag = lag;
                         }
@@ -857,6 +875,9 @@ struct RenderView {
     scale: f32,
     /// Something changed since its last frame.
     dirty: bool,
+    /// The size of the frame its renderer submitted last, the one it can
+    /// keep. `None` before its first and once the view was cleared.
+    submitted: Option<(u32, u32)>,
     /// Android: the window its frames are presented to, kept alive while
     /// the surface made on it lives ([`Drop`]).
     #[cfg(target_os = "android")]
@@ -1152,10 +1173,12 @@ fn apply(
                 pixels: (0, 0),
                 scale: 1.0,
                 dirty: true,
+                submitted: None,
                 #[cfg(target_os = "android")]
                 window: None,
             });
             view.renderer = renderer;
+            view.submitted = None;
             view.made = Instant::now();
             view.dirty = true;
             view.shared.external_dirty.store(false, Ordering::Release);
@@ -1211,6 +1234,7 @@ fn apply(
         Command::Surfaces(id, on) => {
             if let Some(view) = views.get_mut(&id) {
                 view.shared.frames().target.show_on_surfaces(on);
+                view.submitted = None;
                 view.dirty = true;
                 view.update_due();
             }
@@ -1284,6 +1308,7 @@ fn render(
         }
         let mut frames = view.shared.frames();
         frames.target.clear_frame();
+        view.submitted = None;
         let cleared = frames.presentation == Presentation::Frame;
         if cleared {
             frames.presentation = Presentation::ClearPending;
@@ -1369,10 +1394,10 @@ fn render(
     if let Some(display) = display {
         parts = parts.refresh_period(display.period);
     }
-    // Android presents a window's texture once acquired: a frame there is
-    // always drawn.
-    #[cfg(not(target_os = "android"))]
-    {
+    // Only a frame of its own at this size stands for the one asked now: a
+    // view cleared as it collapsed shows none. Android presents a window's
+    // texture once acquired: a frame there is always drawn.
+    if cfg!(not(target_os = "android")) && view.submitted == Some((width, height)) {
         parts = parts.keepable();
     }
     let mut gpu_frame = GpuFrame::new(parts);
@@ -1383,9 +1408,10 @@ fn render(
     // no new frame to collect.
     if !kept {
         let mut shared = view.shared.frames();
-        shared.asked = display.map(|d| d.shown);
+        shared.asked = display.map(|d| d.n);
         shared.target.submit(&device.queue, destination, encoder);
         drop(shared);
+        view.submitted = Some((width, height));
         if let Some(guard) = &device.vulkan_guard {
             guard.note_frame_succeeded();
         }
@@ -1500,19 +1526,23 @@ mod tests {
     }
 
     /// A frame asked at one display frame and shown at the next took one;
-    /// one shown two later took two; a stall counts nothing.
+    /// one shown two later took two; a stall counts nothing. However late the
+    /// display frame that shows it, it is one display frame.
     #[test]
     fn a_frames_lag_is_the_display_frames_it_took_to_be_shown() {
         let t = Instant::now();
         let period = Duration::from_micros(16_667);
-        assert_eq!(Lag::of(t, t + period, period), Some(Lag(1)));
-        assert_eq!(
-            Lag::of(t, t + period * 2 + Duration::from_millis(2), period),
-            Some(Lag(2))
-        );
-        assert_eq!(Lag::of(t, t + period * 9, period), None);
-        assert_eq!(Lag::of(t + period, t, period), None);
-        let display = Display { shown: t, period };
+        assert_eq!(Lag::of(4, 5), Some(Lag(1)));
+        assert_eq!(Lag::of(4, 6), Some(Lag(2)));
+        assert_eq!(Lag::of(4, 13), None);
+        assert_eq!(Lag::of(5, 4), None);
+        // A second tick in the refresh it was asked at.
+        assert_eq!(Lag::of(4, 4), None);
+        let display = Display {
+            shown: t,
+            period,
+            n: 0,
+        };
         assert_eq!(display.shown_after(Lag(2)), t + period * 2);
     }
 
@@ -1524,6 +1554,7 @@ mod tests {
             Some(Display {
                 shown: t + period * n,
                 period,
+                n: n.into(),
             })
         };
         let mut last = None;
@@ -1605,7 +1636,8 @@ mod tests {
         let t0 = Instant::now() + Duration::from_secs(1);
         views.set_display(t0, period);
         views.tick(|_| {});
-        // Collected two display frames on.
+        // The next display frame is late, and shows it, however many ticks
+        // it takes: still one.
         let start = Instant::now();
         loop {
             if views
@@ -1618,7 +1650,7 @@ mod tests {
             if views.with_frame(1, |f| f.width).unwrap_or(0) > 0 {
                 break;
             }
-            views.set_display(t0 + period * 2, period);
+            views.set_display(t0 + period * 3, period);
             let mut new = false;
             views.tick(|id| new |= id == 1);
             if new {
@@ -1631,11 +1663,11 @@ mod tests {
             shown.lock().unwrap().first(),
             Some(&Some((t0 + period, period)))
         );
-        assert_eq!(views.views[&1].shared.frames().lag, Lag(2));
+        assert_eq!(views.views[&1].shared.frames().lag, Lag(1));
         // Kept: asked again, nothing comes back, and red stays shown.
         views.set_props(1, &[("keep".into(), Some(JsonValue::from(true)))]);
         let before = shown.lock().unwrap().len();
-        views.set_display(t0 + period * 3, period);
+        views.set_display(t0 + period * 4, period);
         views.tick(|_| {});
         std::thread::sleep(Duration::from_millis(50));
         let mut new = false;
@@ -1684,6 +1716,53 @@ mod tests {
         }
         let second = show(&mut views).expect("a GPU, as before");
         assert_ne!(second, first);
+    }
+
+    /// A renderer that keeps its frame whenever it can draws again where no
+    /// frame of its own at this size is on screen: a view collapsed and
+    /// shown again, one of another size, one given another renderer.
+    #[test]
+    fn a_frame_is_kept_only_while_one_of_its_size_is_on_screen() {
+        let shown = Arc::new(Mutex::new(Vec::new()));
+        let source = || {
+            let told = shown.clone();
+            nsh_gpu::renderer_source(move || Keeper {
+                keep: true,
+                shown: told.clone(),
+            })
+        };
+        let drawn = || shown.lock().unwrap().len();
+        let mut views = GpuViews::new(PixelFormat::Rgba);
+        views.set(1, Some(source()));
+        views.set_size(1, size(px(2.0), px(2.0)), 1.0);
+        if !wait_for_frame(&mut views) {
+            return; // No GPU here.
+        }
+        assert_eq!(drawn(), 1);
+
+        views.set_size(1, size(px(2.0), px(0.0)), 1.0);
+        assert!(wait_for_frame(&mut views), "the clear is told");
+        assert_eq!(views.with_frame(1, |f| f.width), Some(0));
+        views.set_size(1, size(px(2.0), px(2.0)), 1.0);
+        assert!(wait_for_frame(&mut views), "a frame after the collapse");
+        assert_eq!(drawn(), 2);
+
+        views.set_size(1, size(px(4.0), px(4.0)), 1.0);
+        assert!(wait_for_frame(&mut views), "a frame of the new size");
+        assert_eq!(views.with_frame(1, |f| (f.width, f.height)), Some((4, 4)));
+        assert_eq!(drawn(), 3);
+
+        views.set(1, Some(source()));
+        assert!(wait_for_frame(&mut views), "the new renderer's frame");
+        assert_eq!(drawn(), 4);
+
+        // Nothing of this happened: the frame stays.
+        views.set_props(1, &[("keep".into(), Some(JsonValue::from(true)))]);
+        while views.wants_frame() {
+            views.tick(|_| {});
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert_eq!(drawn(), 4);
     }
 
     #[test]

@@ -55,6 +55,10 @@ pub(crate) struct SurfaceGpu {
     /// Shared with [`GpuViews::on_ready`]: while a tick callback runs, the
     /// next clock tick collects events and frames without scheduling an idle.
     ticking_active: Arc<AtomicBool>,
+    /// What says when the frames are shown, made with the first tick (none:
+    /// not on Wayland).
+    #[cfg(feature = "shader")]
+    presentation: Option<Option<crate::presentation::Presentation>>,
     /// The surface, for its tick callback (set with the first view).
     surface: std::rc::Weak<Surface>,
 }
@@ -312,20 +316,27 @@ fn start(surface: &Surface) {
 
 /// When what `clock`'s current frame paints reaches the screen, as GDK
 /// predicts it, and the refresh period, as the compositor reported it for the
-/// frames before. `refresh_info`'s own time is that of the refresh the frame
+/// frames before: a guess, for where the compositor does not say it
+/// (`presentation.rs`). `refresh_info`'s own time is that of the refresh the frame
 /// starts at, one before it is shown. `None` until the compositor has
 /// reported a frame, or where nothing does (Xvfb).
 fn display_target(clock: &gdk::FrameClock) -> Option<(Instant, Duration)> {
     let (period, _) = clock.refresh_info(clock.frame_time());
     let shown = clock.current_timings()?.predicted_presentation_time();
+    let period = Duration::from_micros(u64::try_from(period).ok()?);
     target_at(Instant::now(), glib::monotonic_time(), shown, period)
 }
 
 /// `shown`, on GLib's monotonic clock in microseconds, as an [`Instant`]:
 /// `now` is the same moment as `monotonic` there. A `shown` of zero is GDK
 /// saying it does not know.
-fn target_at(now: Instant, monotonic: i64, shown: i64, period: i64) -> Option<(Instant, Duration)> {
-    if shown <= 0 || period <= 0 {
+fn target_at(
+    now: Instant,
+    monotonic: i64,
+    shown: i64,
+    period: Duration,
+) -> Option<(Instant, Duration)> {
+    if shown <= 0 || period.is_zero() {
         return None;
     }
     let away = Duration::from_micros(shown.abs_diff(monotonic));
@@ -334,7 +345,7 @@ fn target_at(now: Instant, monotonic: i64, shown: i64, period: i64) -> Option<(I
     } else {
         now.checked_sub(away)?
     };
-    Some((at, Duration::from_micros(period.unsigned_abs())))
+    Some((at, period))
 }
 
 /// One frame of the clock: asks for the frames due, shows those done,
@@ -344,13 +355,41 @@ fn frame(surface: &Rc<Surface>, clock: &gdk::FrameClock) -> bool {
     let mut new = Vec::new();
     let events = {
         let mut gpu = surface.gpu.borrow_mut();
+        let gpu = &mut *gpu;
         let Some(views) = gpu.views.as_mut() else {
             return false;
         };
-        if let Some((shown, period)) = display_target(clock) {
+        #[cfg(feature = "shader")]
+        let view = gpu.ticking.as_ref();
+        #[cfg(feature = "shader")]
+        if gpu.presentation.is_none() {
+            gpu.presentation = view.map(|v| crate::presentation::Presentation::new(&v.display()));
+        }
+        #[cfg(feature = "shader")]
+        let mut presentation = gpu.presentation.as_mut().and_then(Option::as_mut);
+        #[cfg(feature = "shader")]
+        let began = glib::monotonic_time();
+        #[cfg(feature = "shader")]
+        let told = presentation.as_deref_mut().and_then(|p| p.next(began));
+        #[cfg(not(feature = "shader"))]
+        let told = None;
+        let display = match told {
+            Some((shown, period)) => {
+                target_at(Instant::now(), glib::monotonic_time(), shown, period)
+            }
+            None => display_target(clock),
+        };
+        if let Some((shown, period)) = display {
             views.set_display(shown, period);
         }
         views.tick(|id| new.push(id));
+        #[cfg(feature = "shader")]
+        if !new.is_empty()
+            && let Some(presentation) = presentation
+            && let Some(window) = view.and_then(|view| view.native()?.surface())
+        {
+            presentation.ask(&window, began);
+        }
         for id in &new {
             let texture = views
                 .with_frame(*id, |f| {
@@ -461,19 +500,14 @@ mod tests {
     #[test]
     fn a_presentation_time_is_told_on_the_clock_of_instants() {
         let now = Instant::now();
-        let ahead = target_at(now, 5_000_000, 5_012_000, 16_667);
-        assert_eq!(
-            ahead,
-            Some((
-                now + Duration::from_millis(12),
-                Duration::from_micros(16_667)
-            ))
-        );
+        let period = Duration::from_micros(16_667);
+        let ahead = target_at(now, 5_000_000, 5_012_000, period);
+        assert_eq!(ahead, Some((now + Duration::from_millis(12), period)));
         // A tick that runs late names a refresh already past.
-        let past = target_at(now, 5_000_000, 4_999_000, 16_667).unwrap().0;
+        let past = target_at(now, 5_000_000, 4_999_000, period).unwrap().0;
         assert_eq!(past, now - Duration::from_millis(1));
         // Nothing reported yet.
-        assert_eq!(target_at(now, 5_000_000, 0, 16_667), None);
+        assert_eq!(target_at(now, 5_000_000, 0, period), None);
     }
 
     #[test]

@@ -260,6 +260,11 @@ windows-numerics = "0.3"
 webview2-com = "0.39"
 # The Linux backend (GTK 4.14+: Ubuntu 24.04, Debian 13, Fedora 40).
 gtk4 = { version = "0.11", features = ["v4_14"] }
+# When frames reach the screen, from the compositor (`presentation.rs`), on
+# GDK's own connection.
+gdk4-wayland = { version = "0.11", features = ["wayland_crate"] }
+wayland-client = "0.31"
+wayland-protocols = { version = "0.32", features = ["client"] }
 pango = "0.22"
 pangocairo = "0.22"
 # The Linux backend's web views (its feature `webview`) open WebKitGTK 6.0 (2.42+ for

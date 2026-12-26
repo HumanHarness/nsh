@@ -57,6 +57,8 @@ mod shader;
 // as not supported.
 #[cfg(feature = "sound")]
 mod gst;
+#[cfg(feature = "shader")]
+mod presentation;
 #[cfg_attr(not(feature = "sound"), path = "sound_off.rs")]
 mod sound;
 mod surface;

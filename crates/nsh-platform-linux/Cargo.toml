@@ -26,7 +26,7 @@ dev = ["js", "shader", "editor", "emoji-picker", "highlight", "math", "plot", "r
 webview = ["dep:libloading"]
 # Shaders (`Shader`, `ShaderEffect`, `ShaderTransition`, the shader transitions
 # of pages and dialogs), on naga and wgpu. Without it they draw nothing.
-shader = ["nsh-engine/shader"]
+shader = ["nsh-engine/shader", "dep:gdk4-wayland", "dep:wayland-client", "dep:wayland-protocols"]
 # The large parts of `nsh/base`: see `docs/dev/features.md`. An app that imports
 # one its runtime was built without fails at the import, naming it.
 # `Editor` and `DiffView`, with ropey and imara-diff.
@@ -84,6 +84,9 @@ nsh-core = { workspace = true, features = ["animation-gif"] }
 nsh-engine.workspace = true
 nsh-base.workspace = true
 gtk4.workspace = true
+gdk4-wayland = { workspace = true, optional = true }
+wayland-client = { workspace = true, optional = true }
+wayland-protocols = { workspace = true, optional = true }
 # GStreamer, for sounds, loaded at run time (`src/gst.rs`).
 libloading = { workspace = true, optional = true }
 # GIF, and WebP with the feature `webp`, which GDK cannot decode without

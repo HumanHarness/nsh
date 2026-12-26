@@ -442,11 +442,9 @@ pub(crate) struct Surface {
     /// attached session's steps ([`Surface::testing`]).
     #[cfg(feature = "dev")]
     testing: Cell<bool>,
-    /// How far the animation clock is from the time since the surface was
-    /// made: what the test's holds of the app's clock leave behind, so that
-    /// the animations go on from where they stood ([`Surface::clock`]).
-    #[cfg(feature = "dev")]
-    held_by: Cell<f64>,
+    /// How many frames ran ([`Surface::frame`]): whether one came since a
+    /// deadline was set ([`Surface::keep_deadline`]).
+    frames: Cell<u64>,
     /// The time of the current (last) frame (seconds since the surface was
     /// made).
     now: Cell<f64>,
@@ -586,8 +584,7 @@ impl Surface {
             test_model: RefCell::default(),
             #[cfg(feature = "dev")]
             testing: Cell::new(false),
-            #[cfg(feature = "dev")]
-            held_by: Cell::new(0.0),
+            frames: Cell::default(),
             now: Cell::new(0.0),
             drawn: Cell::new(false),
             key_time: Cell::new(f64::MIN),
@@ -828,53 +825,55 @@ impl Surface {
         self.drawn.get()
     }
 
-    /// Seconds since the surface was made (the animation clock). While a test
-    /// holds the app's clock (`nsh test`'s `clock.pause()`,
-    /// [`Surface::held_clock`]), it is the engine's clock from where it was
-    /// held: the animations stand still until the test moves the clock, and
-    /// go on from where they stood once it lets go, the real time that
-    /// passed meanwhile not counting ([`Surface::held_by`]).
+    /// Seconds since the surface was made (the animation clock). Once a test
+    /// held the app's clock (`nsh test`'s `clock.pause()`), it is the
+    /// engine's clock from where it stood then, after the test let go too
+    /// ([`Surface::engine_clock`]).
     pub(crate) fn clock(&self) -> f64 {
-        let real = self.epoch.elapsed().as_secs_f64();
-        #[cfg(not(feature = "dev"))]
-        {
-            real
-        }
         #[cfg(feature = "dev")]
-        {
-            let model = self.test_model.borrow();
-            if let Some(model) = model.as_ref() {
-                if let Some(held) = self.held_clock(model) {
-                    return held;
-                }
-                if let Some(released) = model.take_release() {
-                    // The holds ended where the engine's clock got to: what
-                    // it moved through them counts, the real time does not.
-                    // (All that ended since this clock was last read with no
-                    // hold on: one that began before that does not lose it.)
-                    self.held_by.set(self.held_by.get() + released.by());
-                }
-            }
-            real + self.held_by.get()
+        if let Some((time, _)) = self.engine_clock() {
+            return time;
         }
+        self.epoch.elapsed().as_secs_f64()
     }
 
-    /// The animation clock while a test holds the app's manual clock
-    /// (`model`): where this one stood when the hold began, on
-    /// [`Surface::held_by`]'s clock, plus what the engine's clock did since,
-    /// which is only what the test moved it (`clock.runFor`), so a frame it
-    /// runs comes out at that time. Where this one stood includes what the
-    /// holds before it left, which no frame has taken yet: a hold can begin
-    /// before one reads this clock without a hold on. `None` when no test
-    /// holds it.
+    /// The animation clock from a test's first hold of the app's manual
+    /// clock on, and whether the test holds it now: where this clock stood
+    /// when the hold began, plus what the engine's clock did since. Held,
+    /// only the test moves it (`clock.runFor`), so a frame it runs comes out
+    /// at that time. Let go, the display's frames move it on, also those the
+    /// platform's animations alone ask for ([`Surface::moves_clock`]). The
+    /// app and its animations so read one time: on the system's, a late
+    /// frame would end an animation before the app's clock got there. `None`
+    /// before a first hold.
     #[cfg(feature = "dev")]
-    fn held_clock(&self, model: &nsh_testing::agent::Model) -> Option<f64> {
-        let held = model.hold()?;
-        let then = held.at.saturating_duration_since(self.epoch).as_secs_f64()
-            + self.held_by.get()
-            + model.release_by();
-        let now = model.clock()?.now();
-        Some(then + now.saturating_duration_since(held.clock).as_secs_f64())
+    fn engine_clock(&self) -> Option<(f64, bool)> {
+        let model = self.test_model.borrow();
+        let model = model.as_ref()?;
+        let hold = model.hold()?;
+        let then = hold.at.saturating_duration_since(self.epoch);
+        let since = model.clock()?.now().saturating_duration_since(hold.clock);
+        Some(((then + since).as_secs_f64(), model.clock_held()))
+    }
+
+    /// Whether the animations go by the engine's clock and no test holds it:
+    /// it moves with the display's frames only, so what waits for a time on
+    /// it needs them ([`Surface::engine_clock`]).
+    fn moves_clock(&self) -> bool {
+        #[cfg(feature = "dev")]
+        return matches!(self.engine_clock(), Some((_, false)));
+        #[cfg(not(feature = "dev"))]
+        false
+    }
+
+    /// A drag's move by a test, a display frame after the last: time passes
+    /// between them for the app, also while nothing else asks for frames, or
+    /// the drag would end without a velocity ([`Surface::engine_clock`]).
+    #[cfg(feature = "dev")]
+    pub(crate) fn drag_moved(&self) {
+        if self.moves_clock() && !self.wants_frames() {
+            self.control(|c| c.frame());
+        }
     }
 
     /// When a key message posted at `time` (`GetMessageTime`,
@@ -1848,6 +1847,13 @@ impl Surface {
     /// Converts an [`Instant`](std::time::Instant) into this surface's clock
     /// seconds since startup.
     pub(crate) fn clock_at(&self, instant: std::time::Instant) -> f64 {
+        #[cfg(feature = "dev")]
+        if let Some((time, _)) = self.engine_clock() {
+            // As far from now on that clock as it is on the system's.
+            let now = std::time::Instant::now();
+            return time + instant.saturating_duration_since(now).as_secs_f64()
+                - now.saturating_duration_since(instant).as_secs_f64();
+        }
         instant.saturating_duration_since(self.epoch).as_secs_f64()
     }
 
@@ -1938,6 +1944,8 @@ impl Surface {
             || self.js_frame.get()
             || self.anim_wants_frames()
             || !self.frame_clients.borrow().is_empty()
+            // (An animation no one sees still ends on time.)
+            || (self.moves_clock() && self.anim.try_borrow().is_ok_and(|a| a.animating()))
     }
 
     /// Runs the frame ticker while animations run or JS wants a frame and at
@@ -2054,6 +2062,7 @@ impl Surface {
         }
         self.keeper.set(Some(at));
         let key = self.key;
+        let frames = self.frames.get();
         let late = if testing { TEST_FRAME } else { LATE };
         let ms = ((at + late - now).max(0.0) * 1000.0).ceil() as u64;
         crate::input::after_ms(ms, move || {
@@ -2065,7 +2074,13 @@ impl Surface {
                 return;
             }
             surface.keeper.set(None);
-            if surface.now.get() < at {
+            // (A test's clock may stand while frames run.)
+            let ran = if testing {
+                surface.frames.get() != frames
+            } else {
+                surface.now.get() >= at
+            };
+            if !ran {
                 surface.frame(false);
                 // Nothing composes, so no tick of the ticker's would pause
                 // it: this frame does when it leaves nothing to do.
@@ -2114,7 +2129,11 @@ impl Surface {
             || !self.frame_clients.borrow().is_empty();
         let now = self.clock();
         self.now.set(now);
+        self.frames.set(self.frames.get().wrapping_add(1));
         self.drawn.set(drawn);
+        // The platform's animations go by the engine's clock: this frame
+        // moves it to the next one's time, whether the app asked or not.
+        let moves_clock = moved && self.moves_clock();
         if self.anim.borrow().animating() {
             if drawn {
                 self.anim.borrow_mut().tick_frame(now);
@@ -2123,7 +2142,7 @@ impl Surface {
             }
             self.write_animations();
         }
-        if self.js_frame.replace(false) {
+        if self.js_frame.replace(false) || moves_clock {
             self.control(|c| c.frame());
         }
         let mut clients = std::mem::take(&mut *self.frame_clients.borrow_mut());
