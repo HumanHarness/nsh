@@ -1061,7 +1061,7 @@ mod http {
 
     use super::{MAX_BYTES, MAX_REDIRECTS, TIMEOUT, redirect};
     use crate::{
-        access::Access,
+        access::{Access, is_loopback},
         image::{CacheHeaders, Fetched},
     };
 
@@ -1088,19 +1088,6 @@ mod http {
             let config = if direct { config.proxy(None) } else { config };
             config.build().into()
         })
-    }
-
-    /// Whether `url` names this machine: `localhost` or a loopback address.
-    pub(super) fn is_loopback(url: &str) -> bool {
-        let Ok(url) = url::Url::parse(url) else {
-            return false;
-        };
-        match url.host() {
-            Some(url::Host::Domain(host)) => host.eq_ignore_ascii_case("localhost"),
-            Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
-            Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
-            None => false,
-        }
     }
 
     /// The response that ends a download, the redirects followed to it,

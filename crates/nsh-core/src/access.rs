@@ -2994,8 +2994,42 @@ pub fn is_same_origin(a: &str, b: &str) -> bool {
     }
 }
 
+/// Whether `url` names this device: `localhost` or a loopback address. Such
+/// a request skips the environment's proxy, which has a loopback of its own.
+pub fn is_loopback(url: &str) -> bool {
+    let Ok(url) = crate::url_host::ParsedUrl::parse(url) else {
+        return false;
+    };
+    url.host_str().is_some_and(|host| {
+        host.eq_ignore_ascii_case("localhost")
+            || host
+                .trim_matches(['[', ']'])
+                .parse::<std::net::IpAddr>()
+                .is_ok_and(|ip| ip.is_loopback())
+    })
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn loopback_urls() {
+        for url in [
+            "http://127.0.0.1:8790/assets/logo.svg",
+            "http://localhost:8790/assets/a.ttf",
+            "http://[::1]:8790/assets/a.png",
+        ] {
+            assert!(super::is_loopback(url), "{url}");
+        }
+        for url in [
+            "http://10.0.0.2:8790/assets/a.png",
+            "http://localhost.example.com/",
+            "https://pbs.twimg.com/media/a?format=jpg",
+            "data:,localhost",
+        ] {
+            assert!(!super::is_loopback(url), "{url}");
+        }
+    }
+
     #[test]
     fn capabilities_within_others() {
         let caps = |json: Value| Capabilities::from_json(&json).unwrap();
