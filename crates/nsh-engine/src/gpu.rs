@@ -83,9 +83,12 @@ const KEEP_DEVICE: Duration = Duration::from_secs(30);
 struct Device {
     device: wgpu::Device,
     queue: wgpu::Queue,
-    /// Set by wgpu's device-lost callback so idle completion polling stops
-    /// instead of polling a dead device forever.
+    /// Set by wgpu's device-lost callback: idle completion polling stops
+    /// instead of polling a dead device forever, and the render thread opens
+    /// another ([`Ended::Lost`]).
     lost: Arc<AtomicBool>,
+    /// It finished a frame before it was lost, if it was.
+    finished: Arc<AtomicBool>,
     /// Android: the instance and adapter the device came from, which make
     /// and configure the surfaces of the views' windows.
     #[cfg(target_os = "android")]
@@ -97,8 +100,12 @@ struct Device {
 
 /// Opens the device views render with: a high-performance adapter, the
 /// first backend whose device opens (the shaders' order), with all of the
-/// adapter's features and limits; `None` where no GPU answers.
-fn open_device(vulkan_guard: Option<Arc<crate::vulkan_guard::VulkanGuard>>) -> Option<Device> {
+/// adapter's features and limits; `None` where no GPU answers. Once it is
+/// lost, the render thread hears of it by `to_render`.
+fn open_device(
+    vulkan_guard: Option<Arc<crate::vulkan_guard::VulkanGuard>>,
+    to_render: &ToRender,
+) -> Option<Device> {
     let order = crate::shader::backend_order();
     let mut last = None;
     for (i, &backends) in order.iter().enumerate() {
@@ -155,8 +162,15 @@ fn open_device(vulkan_guard: Option<Arc<crate::vulkan_guard::VulkanGuard>>) -> O
                 }));
                 let lost = Arc::new(AtomicBool::new(false));
                 let lost_cb = Arc::clone(&lost);
+                let to_render = to_render.clone();
                 device.set_device_lost_callback(move |reason, msg| {
                     lost_cb.store(true, Ordering::Release);
+                    // Told by whichever thread polls: the render thread may
+                    // wait for a command.
+                    let to_render = to_render.lock().unwrap_or_else(PoisonError::into_inner);
+                    if let Some(tx) = &*to_render {
+                        let _ = tx.send(Command::Lost);
+                    }
                     log::warn!("GPU views: device lost ({reason:?}): {msg}");
                 });
                 log::debug!("GPU views: {info:?}");
@@ -164,6 +178,7 @@ fn open_device(vulkan_guard: Option<Arc<crate::vulkan_guard::VulkanGuard>>) -> O
                     device,
                     queue,
                     lost,
+                    finished: Arc::default(),
                     #[cfg(target_os = "android")]
                     instance,
                     #[cfg(target_os = "android")]
@@ -345,7 +360,13 @@ enum Command {
     /// does not tell its timing, or the tick was not on the display's
     /// clock).
     Frame(Option<Display>),
+    /// The device was lost.
+    Lost,
 }
+
+/// What a device tells the render thread by; nothing once the
+/// [`GpuViews`] went, so that the thread ends.
+type ToRender = Arc<Mutex<Option<mpsc::Sender<Command>>>>;
 
 /// Android: a view's `ANativeWindow` and what keeps it alive
 /// ([`GpuViews::show_on_window`]). The render thread keeps it beside the
@@ -373,6 +394,7 @@ type Wake = Arc<dyn Fn() + Send + Sync>;
 /// The render thread's handle.
 struct Worker {
     tx: mpsc::Sender<Command>,
+    lost: ToRender,
     /// Joined when the views go, so the device is gone with them.
     thread: Option<std::thread::JoinHandle<()>>,
     device: Arc<Mutex<Opened>>,
@@ -865,9 +887,23 @@ fn has_area((width, height): (u32, u32)) -> bool {
     width != 0 && height != 0
 }
 
+/// The last value of a renderer's prop.
+enum Prop {
+    Json(JsonValue),
+    Number(f64),
+    Color(Rgba),
+}
+
 /// A view on the render thread.
 struct RenderView {
     shared: Arc<Shared>,
+    /// What made its renderer and the props it was given, which make another
+    /// on a new device ([`RenderView::reopen`]), in the order first given.
+    source: Option<GpuSource>,
+    props: Vec<(Arc<str>, Prop)>,
+    /// Its frames go to surfaces ([`Command::Surfaces`]).
+    #[cfg(any(target_vendor = "apple", windows))]
+    on_surfaces: bool,
     renderer: Option<Box<dyn GpuRenderer>>,
     made: Instant,
     last_target: Option<Instant>,
@@ -897,6 +933,70 @@ impl Drop for RenderView {
 }
 
 impl RenderView {
+    /// A renderer made from its source for `device`, in place of the one it
+    /// had, with the props given since.
+    fn open(&mut self, device: Option<&Device>, wake: &Arc<Mutex<Option<Wake>>>) {
+        self.submitted = None;
+        self.made = Instant::now();
+        self.dirty = true;
+        self.shared.external_dirty.store(false, Ordering::Release);
+        // The old one goes first: two never hold the view's GPU memory.
+        self.renderer = None;
+        self.renderer = self.source.as_ref().and_then(nsh_gpu::make_renderer);
+        if let (Some(device), Some(renderer)) = (device, self.renderer.as_mut()) {
+            let waker = make_waker(&self.shared, wake);
+            renderer.prepare(&GpuContext::new(&device.device, &device.queue).with_waker(waker));
+        } else {
+            // Invalidate any waker owned by a previous renderer on this view.
+            self.shared.waker_gen.fetch_add(1, Ordering::AcqRel);
+        }
+        if let Some(renderer) = self.renderer.as_mut() {
+            for (name, value) in &self.props {
+                match value {
+                    Prop::Json(value) => renderer.set_prop(name, Some(value)),
+                    Prop::Number(value) => renderer.set_animated_number(name, *value),
+                    Prop::Color(value) => renderer.set_animated_color(name, *value),
+                }
+            }
+        }
+        self.update_due();
+    }
+
+    /// `name`'s last value, for the renderer of another device.
+    fn keep_prop(&mut self, name: Arc<str>, value: Option<Prop>) {
+        let at = self.props.iter().position(|(n, _)| *n == name);
+        match (at, value) {
+            (Some(i), Some(value)) => self.props[i].1 = value,
+            (Some(i), None) => drop(self.props.remove(i)),
+            (None, Some(value)) => self.props.push((name, value)),
+            (None, None) => {}
+        }
+    }
+
+    /// Its device was lost: what it made there goes. The pixels last read
+    /// back stay shown until a frame of the next device replaces them.
+    fn close(&mut self) {
+        self.renderer = None;
+        self.shared.waker_gen.fetch_add(1, Ordering::AcqRel);
+        self.shared.frames().target.device_lost();
+    }
+
+    /// Goes on, after [`Self::close`], on the `device` opened in place of the
+    /// lost one.
+    fn reopen(&mut self, device: Option<&Device>, wake: &Arc<Mutex<Option<Wake>>>) {
+        #[cfg(any(target_vendor = "apple", windows))]
+        self.shared
+            .frames()
+            .target
+            .show_on_surfaces(self.on_surfaces);
+        self.open(device, wake);
+        #[cfg(target_os = "android")]
+        if let Some(window) = self.window.take() {
+            show_on_window(self, device, Some(window));
+        }
+        self.shared.asked.store(false, Ordering::SeqCst);
+    }
+
     fn update_due(&self) {
         let animates = self.renderer.as_ref().is_some_and(|r| r.animating());
         let due = self.renderer.is_some()
@@ -945,34 +1045,66 @@ fn start(
     keep_device: Duration,
 ) -> Worker {
     let (tx, rx) = mpsc::channel();
+    let to_render: ToRender = Arc::new(Mutex::new(Some(tx.clone())));
+    let lost = to_render.clone();
     let device: Arc<Mutex<Opened>> = Arc::default();
     let opened = device.clone();
     let spawned = std::thread::Builder::new()
         .name("nsh-gpu-views".into())
         .spawn(move || {
+            let mut views = FxHashMap::default();
             let mut first = None;
+            let mut device = open_device(vulkan_guard.clone(), &to_render);
             loop {
-                let device = open_device(vulkan_guard.clone());
                 let set = |to| *opened.lock().unwrap_or_else(PoisonError::into_inner) = to;
                 set(device.clone().map_or(Opened::NoGpu, Opened::Yes));
                 let ended = run(
                     device.as_ref(),
                     format,
                     first.take(),
+                    &mut views,
                     &rx,
                     &outbox,
                     &wake,
                     keep_device,
                 );
                 set(Opened::No);
-                drop(device);
-                // Let go of with no view left: the next one opens another.
                 match ended {
-                    Ended::Idle => first = rx.recv().ok(),
-                    Ended::Gone => return,
-                }
-                if first.is_none() {
-                    return;
+                    // Let go of with no view left: the next one opens another.
+                    Ended::Idle => {
+                        drop(device.take());
+                        first = rx.iter().find(|c| !matches!(c, Command::Lost));
+                        if first.is_none() {
+                            return;
+                        }
+                        device = open_device(vulkan_guard.clone(), &to_render);
+                    }
+                    // What they made with the device goes first.
+                    Ended::Gone => {
+                        views.clear();
+                        return;
+                    }
+                    // Its views go on, on another.
+                    Ended::Lost => {
+                        views.values_mut().for_each(RenderView::close);
+                        let finished = (device.take())
+                            .is_some_and(|device| device.finished.load(Ordering::Acquire));
+                        // One lost before it finished a frame was lost to
+                        // what the views draw: the next would be too.
+                        device = if finished {
+                            open_device(vulkan_guard.clone(), &to_render)
+                        } else {
+                            log::warn!(
+                                "GPU views: the device was lost before a frame was done; \
+                                 they draw nothing"
+                            );
+                            None
+                        };
+                        for view in views.values_mut() {
+                            view.reopen(device.as_ref(), &wake);
+                        }
+                        notify(&wake);
+                    }
                 }
             }
         });
@@ -984,7 +1116,12 @@ fn start(
             None
         }
     };
-    Worker { tx, thread, device }
+    Worker {
+        tx,
+        lost,
+        thread,
+        device,
+    }
 }
 
 impl Drop for Worker {
@@ -992,6 +1129,7 @@ impl Drop for Worker {
     /// surface does (at most a frame's encoding is waited for).
     fn drop(&mut self) {
         let (tx, _) = mpsc::channel();
+        *self.lost.lock().unwrap_or_else(PoisonError::into_inner) = None;
         drop(std::mem::replace(&mut self.tx, tx));
         if let Some(thread) = self.thread.take() {
             let _ = thread.join();
@@ -1006,6 +1144,17 @@ enum Ended {
     Idle,
     /// The [`GpuViews`] went.
     Gone,
+    /// The device was lost (a driver reset or update, a GPU removed, an error
+    /// the driver does not recover from): nothing renders on it any more.
+    Lost,
+}
+
+/// Tells the main thread there is something for it ([`GpuViews::on_ready`]).
+fn notify(wake: &Mutex<Option<Wake>>) {
+    let cb = wake.lock().unwrap_or_else(PoisonError::into_inner).clone();
+    if let Some(cb) = cb {
+        cb();
+    }
 }
 
 /// Waits for the next render-thread command, at most `keep` when given and no
@@ -1058,18 +1207,19 @@ fn recv_next_command(
 }
 
 /// The render thread: takes the main thread's commands, renders the views
-/// due when asked, until the [`GpuViews`] goes or `device` had no view for
-/// `keep`. `first` is a command already taken.
+/// due when asked, until the [`GpuViews`] goes, `device` is lost or it had no
+/// view for `keep`. `first` is a command already taken.
+#[allow(clippy::too_many_arguments, reason = "render thread state")]
 fn run(
     device: Option<&Device>,
     format: PixelFormat,
     mut first: Option<Command>,
+    views: &mut FxHashMap<NodeId, RenderView>,
     rx: &mpsc::Receiver<Command>,
     outbox: &Mutex<Outbox>,
     wake: &Arc<Mutex<Option<Wake>>>,
     keep: Duration,
 ) -> Ended {
-    let mut views: FxHashMap<NodeId, RenderView> = FxHashMap::default();
     let pending_gpu_done = Arc::new(AtomicUsize::new(0));
     let mut poll_backoff_ms: u64 = 2;
     loop {
@@ -1105,7 +1255,7 @@ fn run(
                 display = at;
                 continue;
             }
-            frame |= apply(&mut views, device, command, wake);
+            frame |= apply(views, device, command, wake);
         }
         let Some(device) = device else {
             for view in views.values() {
@@ -1114,12 +1264,19 @@ fn run(
             }
             continue;
         };
+        if device.lost.load(Ordering::Acquire) {
+            return if views.is_empty() {
+                Ended::Idle
+            } else {
+                Ended::Lost
+            };
+        }
         if !frame {
             continue;
         }
         let mut events = Vec::new();
         let mut ready = false;
-        for (&id, view) in &mut views {
+        for (&id, view) in views.iter_mut() {
             ready |= render(device, format, view, display, &pending_gpu_done, |e| {
                 events.push((id, e.name, e.data))
             });
@@ -1141,10 +1298,7 @@ fn run(
             ready = true;
         }
         if ready {
-            let cb = wake.lock().unwrap_or_else(PoisonError::into_inner).clone();
-            if let Some(cb) = cb {
-                cb();
-            }
+            notify(wake);
         }
     }
 }
@@ -1158,15 +1312,12 @@ fn apply(
 ) -> bool {
     match command {
         Command::Set(id, shared, source) => {
-            let renderer = source.as_ref().and_then(|s| {
-                let made = nsh_gpu::make_renderer(s);
-                if made.is_none() {
-                    log::warn!("GPU views: view {id}'s renderer is no GPU renderer");
-                }
-                made
-            });
             let view = views.entry(id).or_insert_with(|| RenderView {
                 shared,
+                source: None,
+                props: Vec::new(),
+                #[cfg(any(target_vendor = "apple", windows))]
+                on_surfaces: false,
                 renderer: None,
                 made: Instant::now(),
                 last_target: None,
@@ -1177,26 +1328,21 @@ fn apply(
                 #[cfg(target_os = "android")]
                 window: None,
             });
-            view.renderer = renderer;
-            view.submitted = None;
-            view.made = Instant::now();
-            view.dirty = true;
-            view.shared.external_dirty.store(false, Ordering::Release);
-            if let (Some(device), Some(renderer)) = (device, view.renderer.as_mut()) {
-                let waker = make_waker(&view.shared, wake);
-                renderer.prepare(&GpuContext::new(&device.device, &device.queue).with_waker(waker));
-            } else {
-                // Invalidate any waker owned by a previous renderer on this view.
-                view.shared.waker_gen.fetch_add(1, Ordering::AcqRel);
+            view.source = source;
+            // A new renderer is given its props anew.
+            view.props.clear();
+            view.open(device, wake);
+            if view.source.is_some() && view.renderer.is_none() {
+                log::warn!("GPU views: view {id}'s renderer is no GPU renderer");
             }
-            view.update_due();
         }
         Command::Props(id, props) => {
             if let Some(view) = views.get_mut(&id) {
-                if let Some(renderer) = view.renderer.as_mut() {
-                    for (name, value) in &props {
-                        renderer.set_prop(name, value.as_ref());
+                for (name, value) in props {
+                    if let Some(renderer) = view.renderer.as_mut() {
+                        renderer.set_prop(&name, value.as_ref());
                     }
+                    view.keep_prop(name, value.map(Prop::Json));
                 }
                 view.dirty = true;
                 view.update_due();
@@ -1207,6 +1353,7 @@ fn apply(
                 if let Some(renderer) = view.renderer.as_mut() {
                     renderer.set_animated_number(&name, value);
                 }
+                view.keep_prop(name, Some(Prop::Number(value)));
                 view.dirty = true;
                 view.update_due();
             }
@@ -1216,6 +1363,7 @@ fn apply(
                 if let Some(renderer) = view.renderer.as_mut() {
                     renderer.set_animated_color(&name, value);
                 }
+                view.keep_prop(name, Some(Prop::Color(value)));
                 view.dirty = true;
                 view.update_due();
             }
@@ -1233,6 +1381,7 @@ fn apply(
         #[cfg(any(target_vendor = "apple", windows))]
         Command::Surfaces(id, on) => {
             if let Some(view) = views.get_mut(&id) {
+                view.on_surfaces = on;
                 view.shared.frames().target.show_on_surfaces(on);
                 view.submitted = None;
                 view.dirty = true;
@@ -1252,6 +1401,8 @@ fn apply(
             }
         }
         Command::Frame(_) => return true,
+        // [`run`] looks after each round of commands.
+        Command::Lost => {}
     }
     false
 }
@@ -1412,6 +1563,14 @@ fn render(
         shared.target.submit(&device.queue, destination, encoder);
         drop(shared);
         view.submitted = Some((width, height));
+        if !device.finished.load(Ordering::Acquire) {
+            let (finished, lost) = (device.finished.clone(), device.lost.clone());
+            device.queue.on_submitted_work_done(move || {
+                if !lost.load(Ordering::Acquire) {
+                    finished.store(true, Ordering::Release);
+                }
+            });
+        }
         if let Some(guard) = &device.vulkan_guard {
             guard.note_frame_succeeded();
         }
@@ -1803,6 +1962,104 @@ mod tests {
         assert!(views.wants_frame());
         assert!(wait_for_frame(&mut views), "a frame");
         assert_eq!(&pixels(&views)[..4], &[0, 0, 0, 255]);
+    }
+
+    /// The render thread's device; `None` without a GPU.
+    fn device(views: &GpuViews) -> Option<Device> {
+        match views.worker.as_ref()?.opened() {
+            Opened::Yes(device) => Some(device),
+            _ => None,
+        }
+    }
+
+    /// Ticks until view `id` shows `red`.
+    fn wait_for_red(views: &mut GpuViews, id: NodeId, red: f64, what: &str) {
+        let want = (red * 255.0).round() as u8;
+        let start = Instant::now();
+        loop {
+            views.tick(|_| {});
+            let shown = views
+                .with_frame(id, |f| f.pixels.first().copied())
+                .flatten();
+            if shown == Some(want) {
+                return;
+            }
+            assert!(
+                start.elapsed() < Duration::from_secs(10),
+                "{what}: view {id} shows {shown:?}, not {want}"
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    /// Views go on, with the props they were given, on the device opened in
+    /// place of a lost one, whatever they are asked around it.
+    #[test]
+    fn gpu_views_outlive_a_lost_device() {
+        let mut views = GpuViews::new(PixelFormat::Rgba);
+        let (source, _) = fill();
+        views.set(1, Some(source));
+        views.set_size(1, size(px(2.0), px(2.0)), 1.0);
+        if !wait_for_frame(&mut views) {
+            eprintln!("no GPU: skipped");
+            return;
+        }
+        let (source, _) = fill();
+        views.set(2, Some(source));
+        views.set_size(2, size(px(2.0), px(2.0)), 1.0);
+        let mut seed = 0x2545_f491_u32;
+        let mut next = move |n: u32| {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            seed % n
+        };
+        let mut red = [0.0, 0.0];
+        for round in 0..24 {
+            // Lost at rest, or with a frame on its way.
+            if next(2) == 0 {
+                views.tick(|_| {});
+            }
+            let lost = device(&views).expect("a device");
+            lost.device.destroy();
+            for _ in 0..next(6) {
+                let i = next(2) as usize;
+                let id = i as NodeId + 1;
+                match next(4) {
+                    0 => {
+                        red[i] = f64::from(next(5)) / 5.0;
+                        views.set_props(id, &[("red".into(), Some(JsonValue::from(red[i])))]);
+                    }
+                    1 => {
+                        red[i] = f64::from(next(5)) / 5.0;
+                        views.set_animated(id, "red", AnimatedPropValue::Number(red[i]));
+                    }
+                    2 => {
+                        let side = next(3) as f32 + 1.0;
+                        views.set_size(id, size(px(side), px(side)), 1.0);
+                    }
+                    _ => views.tick(|_| {}),
+                }
+            }
+            // What finds a device lost at rest: a frame asked.
+            views.set_props(1, &[("other".into(), Some(JsonValue::from(round)))]);
+            for (id, red) in [(1, red[0]), (2, red[1])] {
+                wait_for_red(&mut views, id, red, &format!("round {round}"));
+            }
+            let start = Instant::now();
+            // The one it opened finished a frame: only such a one is replaced.
+            while device(&views).is_none_or(|d| {
+                d.lost.load(Ordering::Acquire) || !d.finished.load(Ordering::Acquire)
+            }) {
+                assert!(
+                    start.elapsed() < Duration::from_secs(10),
+                    "round {round}: no other device was opened"
+                );
+                views.set_props(1, &[("other".into(), None)]);
+                views.tick(|_| {});
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        }
     }
 
     #[cfg(target_vendor = "apple")]
