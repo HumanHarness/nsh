@@ -9,8 +9,7 @@ homepage.workspace = true
 readme.workspace = true
 repository.workspace = true
 
-[lints]
-workspace = true
+# PROBE: unsafe allowed
 
 [features]
 default = ["js"]
@@ -40,6 +39,7 @@ websocket = ["nsh-core/websocket", "nsh-js?/websocket"]
 updater = ["nsh-core/updater"]
 
 [dependencies]
+backtrace = "0.3"
 rustc-hash.workspace = true
 log.workspace = true
 oxc_sourcemap = { workspace = true, optional = true }

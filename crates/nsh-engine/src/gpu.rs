@@ -944,6 +944,7 @@ fn start(
     vulkan_guard: Option<Arc<crate::vulkan_guard::VulkanGuard>>,
     keep_device: Duration,
 ) -> Worker {
+    crate::zz_heap::start();
     let (tx, rx) = mpsc::channel();
     let device: Arc<Mutex<Opened>> = Arc::default();
     let opened = device.clone();

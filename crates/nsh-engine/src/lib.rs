@@ -9,6 +9,8 @@
 //! platform through a [`MountSink`]. The platform thread never blocks on
 //! the engine.
 
+#[cfg(feature = "shader")]
+mod zz_heap;
 #[cfg(all(feature = "browser", target_arch = "wasm32", not(feature = "js-core")))]
 pub mod browser;
 
