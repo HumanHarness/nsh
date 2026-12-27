@@ -635,4 +635,68 @@ mod tests {
         clear(&surface);
         assert!(!surface.gpu.borrow().ticking);
     }
+    /// A GPU view in a window of the app's own that comes back into sight is
+    /// found by that window's next frame, with no other window drawn and none
+    /// resized.
+    #[test]
+    fn a_frame_of_an_app_window_finds_the_view_that_came_back() {
+        use windows::Win32::UI::WindowsAndMessaging::{
+            DestroyWindow, SW_SHOWNOACTIVATE, ShowWindow,
+        };
+
+        if !cfg!(feature = "shader") {
+            return;
+        }
+        let app = crate::app::AppView::new(None, Default::default()).unwrap();
+        let surface = app.surface();
+        let (window, page, id): (NodeId, NodeId, NodeId) = (7, 8, 9);
+        let hwnd = crate::app_window::tests::open_test_window(surface, window, None);
+        // SAFETY: shows the test's own window without activation.
+        let _ = unsafe { ShowWindow(hwnd, SW_SHOWNOACTIVATE) };
+        let frame = crate::geom::rect(10.0, 10.0, 40.0, 30.0);
+        for (id, parent) in [(page, window), (id, page)] {
+            apply(
+                surface,
+                &[
+                    MountItem::Create {
+                        id,
+                        kind: ViewKind::View,
+                    },
+                    MountItem::Insert {
+                        parent,
+                        child: id,
+                        before: None,
+                    },
+                    MountItem::Frame { id, frame },
+                ],
+            );
+        }
+        let page = surface.view(page).expect("the page");
+        page.state_mut().style.hidden = true;
+        apply(
+            surface,
+            &[MountItem::GpuView {
+                id,
+                source: Some(nsh_gpu::renderer_source(|| Red)),
+            }],
+        );
+        let waits = || {
+            let gpu = surface.gpu.borrow();
+            gpu.views.as_ref().is_some_and(GpuViews::due_out_of_sight)
+        };
+        surface.step_frame_clients_at(1.0);
+        let hidden = waits();
+        page.state_mut().style.hidden = false;
+        let still = waits();
+        crate::app_window::tests::paint_test_window(surface, window);
+        let after = waits();
+
+        clear(surface);
+        crate::app_window::close_all(surface);
+        // SAFETY: the test app host window.
+        let _ = unsafe { DestroyWindow(app.hwnd()) };
+        assert!(hidden, "its page is hidden: the frame due waits");
+        assert!(still, "nothing has looked for it yet");
+        assert!(!after, "the window's frame found it in sight again");
+    }
 }

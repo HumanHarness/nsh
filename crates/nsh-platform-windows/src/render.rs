@@ -2460,6 +2460,10 @@ pub(crate) fn window_frame(surface: &Rc<Surface>, frame: WindowFrame<'_>) -> Fra
         composed,
         damage,
     } = frame;
+    // Shader and GPU views of this window that came into sight render for
+    // the frames after it, as in [`frame`]: no other window need be drawn.
+    crate::shader::reveal();
+    crate::gpu_view::reveal();
     let gfx = match gfx::get() {
         Ok(gfx) => gfx,
         Err(err) => {

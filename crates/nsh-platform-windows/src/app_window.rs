@@ -2312,6 +2312,11 @@ pub(crate) mod tests {
         let _ = std::fs::remove_file(path);
     }
 
+    /// Draws window `id`, as its `WM_PAINT` does.
+    pub(crate) fn paint_test_window(surface: &Rc<Surface>, id: NodeId) {
+        paint(surface, &get(surface, id).unwrap());
+    }
+
     pub(crate) fn open_test_window(
         surface: &Rc<Surface>,
         id: NodeId,
