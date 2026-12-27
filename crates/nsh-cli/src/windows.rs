@@ -46,7 +46,8 @@ const VERSION_ID: u16 = 1;
 /// the one the loader reads for the process.
 const MANIFEST_ID: u16 = 1;
 
-/// The manifest of a packaged runner: the Common-Controls 6.0 dependency
+/// The manifest of a packaged runner: the segment heap (docs/dev/performance.md),
+/// the Common-Controls 6.0 dependency
 /// and per-monitor v2 DPI awareness, which the runner asks for in code too
 /// (`SetProcessDpiAwarenessContext`), so the two agree. The development
 /// host links the same file (`crates/nsh-windows-host/windows.manifest`).
@@ -1182,13 +1183,14 @@ mod tests {
         assert_eq!(resource_types(b"not an executable"), None);
     }
 
-    /// The runner's manifest asks for the themed common controls and the
-    /// DPI awareness the runner sets in code.
+    /// The runner's manifest asks for the themed common controls, the DPI
+    /// awareness the runner sets in code and the segment heap.
     #[test]
-    fn the_manifest_asks_for_common_controls_and_per_monitor_dpi() {
+    fn the_manifest_asks_for_common_controls_per_monitor_dpi_and_the_segment_heap() {
         assert!(MANIFEST.contains("Microsoft.Windows.Common-Controls"));
         assert!(MANIFEST.contains("6.0.0.0"));
         assert!(MANIFEST.contains(">PerMonitorV2</dpiAwareness>"));
+        assert!(MANIFEST.contains(">SegmentHeap</heapType>"));
     }
 
     /// A package cross-built on Linux or macOS is the update of Windows, not

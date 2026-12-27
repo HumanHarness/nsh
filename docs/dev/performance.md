@@ -2845,6 +2845,21 @@ bytes are the GPU driver's writable image sections (`nvwgf2umx.dll`, `nvgpucomp6
 brings; the app's own private regions are about 22 MB committed. The TSX build of the same app (`nsh package
 examples/tasks --target windows`) reads 15.8 MB private working set shown, QuickJS included.
 
+## Windows heap after closing windows
+
+Measured on Windows 11 on 2026-12-27, release, NVIDIA GPU: an app with a GPU view and a large scene opens its window,
+draws, closes it to the tray and is read 45 s later, round after round. The same build, with and without
+`<heapType>SegmentHeap</heapType>` in the manifest of the executable; one run each.
+
+| Private bytes after round | 1 | 5 | 10 | 15 | 30 |
+| --- | --- | --- | --- | --- | --- |
+| Default heap | 238.8 MB | 293.6 MB | 305.5 MB | 358.0 MB | 388.6 MB |
+| Segment heap | 231.2 MB | 253.4 MB | 260.8 MB | 262.1 MB | not run |
+
+About 75 MB of the heap is in use in both. The rest of the default heap is free blocks between them: asked to give
+them back (`HeapSetInformation`, `HeapOptimizeResources`) after round 30 it returned 67 MB, and took most of it again in
+the next round. The segment heap had nothing to return when asked.
+
 ## Plot data updates
 
 A data update records each mark's canvas once, in the pass that reads the new rows; with `motion.update` once more
