@@ -49,6 +49,13 @@ handle) and `crates/nsh-engine/src/gpu.rs` (the runtime) are the reference; this
   never gives back a command encoder, and on Direct3D 12 each keeps the memory of the largest frame it recorded, hundreds
   of MB for a heavy one. A renderer gets the device in `prepare`, so an app that keeps a clone of it past its renderers
   keeps all of that too.
+  A device can be lost under its views (a driver reset or update, a GPU removed, an error the backend does not recover
+  from): wgpu says so as either thread submits or polls, its callback tells the render thread (`Command::Lost`), and
+  nothing renders on it again. The render thread then opens another
+  (`Ended::Lost`), makes each view's renderer anew from its source, hands it the last value of every prop it was given
+  (`RenderView::reopen`) and wakes the main thread, which asks for a frame of each. A device lost at rest is found by the
+  next frame asked. Pixels read back stay shown meanwhile; a surface of the lost device does not. A device lost before it
+  finished one frame was lost to what the views draw: no other is opened, and they draw nothing.
   When the app stops, each backend drops its `GpuViews`, which waits for the render thread to end with its renderers
   and device: the process may exit next, and a renderer's own threads must not be using the GPU then.
 

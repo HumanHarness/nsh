@@ -141,13 +141,13 @@ impl Target {
     fn collect_mapped(&self, newest: usize, frame: &mut Frame) -> bool {
         let selected = &self.readbacks[newest];
         let chosen_serial = selected.serial;
-        let changed = chosen_serial > frame.serial;
-        if changed {
-            let data = selected
-                .buffer
-                .slice(..)
-                .get_mapped_range()
-                .expect("a mapped readback buffer maps its whole range");
+        // Losing the device destroys its buffers, mapped ones too: that frame
+        // is gone, and the one before stays shown.
+        let data = (chosen_serial > frame.serial)
+            .then(|| selected.buffer.slice(..).get_mapped_range().ok())
+            .flatten();
+        let changed = data.is_some();
+        if let Some(data) = data {
             frame.pixels.clear();
             frame.pixels.extend_from_slice(&data);
             frame.width = self.width;
@@ -665,6 +665,22 @@ impl FrameTarget {
     /// Puts back a frame [`Self::take_frame`] took.
     pub(crate) fn restore_frame(&mut self, frame: Frame) {
         self.frame = frame;
+    }
+
+    /// The device its frames were rendered on was lost: its textures,
+    /// buffers and the frames on their way go. The pixels last read back stay
+    /// ([`Self::frame`]), and frames go to nothing until asked again
+    /// ([`Self::show_on_surfaces`], a window).
+    pub(crate) fn device_lost(&mut self) {
+        self.target = None;
+        #[cfg(any(target_vendor = "apple", windows))]
+        {
+            self.on_surfaces = false;
+            self.surfaces = None;
+            self.previous = None;
+        }
+        #[cfg(target_os = "android")]
+        self.drop_window();
     }
 
     /// Retires the displayed and in-flight frames; `true` when one was shown.
