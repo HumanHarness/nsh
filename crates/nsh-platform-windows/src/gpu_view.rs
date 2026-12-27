@@ -93,9 +93,51 @@ thread_local! {
     static UNSHARED: RefCell<Vec<(Weak<Surface>, NodeId)>> = RefCell::default();
 }
 
+thread_local! {
+    static SEEN: RefCell<Vec<Weak<Surface>>> = RefCell::default();
+    static LAST: RefCell<String> = RefCell::default();
+}
+
+/// TRACE (#3001): the state of every surface's views, once each time it changed.
+fn trace(at: &str) {
+    let mut line = String::new();
+    SEEN.with(|s| {
+        for surface in s.borrow().iter().filter_map(Weak::upgrade) {
+            let Ok(gpu) = surface.gpu.try_borrow() else {
+                line += " (gpu held)";
+                continue;
+            };
+            let views = gpu.views.as_ref().map(GpuViews::trace).unwrap_or_default();
+            line += &format!(
+                " ticking={} composing={} seen={} {views}",
+                gpu.ticking,
+                surface.composing(),
+                crate::presence::screen_seen(),
+            );
+            for v in &gpu.shown {
+                line += &match v.try_state() {
+                    Some(s) => format!(" ({} frame {:?} hidden={} concealed={})", s.id, s.frame.size, s.style.hidden, s.concealed),
+                    None => " (state held)".into(),
+                };
+                line += if v.attached() { "" } else { " DETACHED" };
+            }
+        }
+    });
+    line += &format!(" listed={}", HIDDEN.with(|h| h.try_borrow().map_or(99, |h| h.len())));
+    if LAST.with(|l| l.replace(line.clone()) != line) {
+        log::warn!("TRACE3001 {at}:{line}");
+    }
+}
+
 /// Mounts `source`'s renderer on `view` (`None`: it draws nothing of its
 /// own).
 pub(crate) fn set(surface: &Rc<Surface>, view: &NshView, source: Option<GpuSource>) {
+    SEEN.with(|s| {
+        let weak = Rc::downgrade(surface);
+        if !s.borrow().iter().any(|w| w.ptr_eq(&weak)) {
+            s.borrow_mut().push(weak);
+        }
+    });
     let new = {
         let mut state = view.state_mut();
         let new = state.gpu.is_none();
@@ -277,6 +319,11 @@ fn sync(surface: &Rc<Surface>, sight: bool) -> bool {
 
 /// Starts the frame client while a view wants a frame.
 fn start(surface: &Rc<Surface>) {
+    start_untraced(surface);
+    trace("start");
+}
+
+fn start_untraced(surface: &Rc<Surface>) {
     if surface.gpu.borrow().ticking || !sync(surface, false) {
         return;
     }
@@ -290,7 +337,9 @@ fn start(surface: &Rc<Surface>) {
         if surface.gpu.borrow().tick_gen != tick_gen {
             return Next::Done;
         }
-        if frame(surface) {
+        let more = frame(surface);
+        trace(if more { "frame, more" } else { "frame, done" });
+        if more {
             Next::Frame
         } else {
             surface.gpu.borrow_mut().ticking = false;
@@ -378,6 +427,7 @@ fn display_target() -> Option<(std::time::Instant, std::time::Duration)> {
 /// could not be opened back to reading their frames back, and starts the
 /// views that came into sight.
 pub(crate) fn reveal() {
+    trace("before a window frame");
     for (surface, id) in UNSHARED.with(|u| std::mem::take(&mut *u.borrow_mut())) {
         let Some(surface) = surface.upgrade() else {
             continue;

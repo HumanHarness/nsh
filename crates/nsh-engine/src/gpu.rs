@@ -692,6 +692,36 @@ impl GpuViews {
         })
     }
 
+    /// TRACE (#3001): what decides whether each view renders.
+    pub fn trace(&self) -> String {
+        let mut out = String::new();
+        for (id, v) in &self.views {
+            let s = &v.shared;
+            let frames = s.try_frames().map_or("busy".into(), |f| {
+                format!(
+                    "{} pending={}",
+                    match f.presentation {
+                        Presentation::Frame => "frame",
+                        Presentation::ClearPending => "clear-pending",
+                        _ => "empty",
+                    },
+                    f.target.pending()
+                )
+            });
+            out += &format!(
+                "[view {id} {}x{} hidden={} due={} dirty={} asked={} animates={} {frames}]",
+                v.pixels.0,
+                v.pixels.1,
+                s.hidden.load(Ordering::Acquire),
+                s.due.load(Ordering::SeqCst),
+                s.external_dirty.load(Ordering::SeqCst),
+                s.asked.load(Ordering::SeqCst),
+                s.animates.load(Ordering::Acquire),
+            );
+        }
+        out
+    }
+
     /// Whether a view out of sight ([`Self::set_hidden`]) has a frame due,
     /// which it renders once it shows again. A backend that hears of no view
     /// coming back into sight keeps asking on its frame clock while this
@@ -1277,9 +1307,21 @@ fn run(
         let mut events = Vec::new();
         let mut ready = false;
         for (&id, view) in views.iter_mut() {
-            ready |= render(device, format, view, display, &pending_gpu_done, |e| {
+            let begun = Instant::now();
+            let was = (view.dirty, view.submitted, view.shared.hidden.load(Ordering::Acquire));
+            let before = events.len();
+            let changed = render(device, format, view, display, &pending_gpu_done, |e| {
                 events.push((id, e.name, e.data))
             });
+            ready |= changed;
+            let names: Vec<_> = events[before..].iter().map(|e| e.1.to_string()).collect();
+            let line = format!(
+                "render view {id} {:?} (dirty, submitted, hidden)={was:?} -> changed={changed} dirty={} events={names:?}",
+                view.pixels, view.dirty
+            );
+            if TRACED.with(|t| t.replace(line.clone()) != line) {
+                log::warn!("TRACE3001 {line} in {:?}", begun.elapsed());
+            }
         }
         if ready {
             let _ = device.device.poll(wgpu::PollType::Poll);
@@ -1301,6 +1343,10 @@ fn run(
             notify(wake);
         }
     }
+}
+
+thread_local! {
+    static TRACED: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
 }
 
 /// Applies `command`; `true` when it asks for frames.
