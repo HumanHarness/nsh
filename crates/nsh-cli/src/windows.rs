@@ -46,9 +46,9 @@ const VERSION_ID: u16 = 1;
 /// the one the loader reads for the process.
 const MANIFEST_ID: u16 = 1;
 
-/// The manifest of a packaged runner: the segment heap (docs/dev/performance.md),
-/// the Common-Controls 6.0 dependency
-/// and per-monitor v2 DPI awareness, which the runner asks for in code too
+/// The manifest of a packaged runner: the segment heap
+/// (docs/dev/performance.md), the Common-Controls 6.0 dependency and
+/// per-monitor v2 DPI awareness, which the runner asks for in code too
 /// (`SetProcessDpiAwarenessContext`), so the two agree. The development
 /// host links the same file (`crates/nsh-windows-host/windows.manifest`).
 const MANIFEST: &str = include_str!("windows.manifest");
