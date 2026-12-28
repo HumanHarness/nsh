@@ -880,6 +880,52 @@ fn an_apps_image_on_its_own_is_at_most_as_wide_as_the_text() {
     assert_eq!(inline.size.height, px(10.0), "{inline:?}");
 }
 
+#[component]
+fn WideInlineCustomImages() -> impl IntoElement {
+    view().w(px(300.0)).child(
+        text_view()
+            .markdown(concat!(
+                "Text ![WideInline](https://example.com/a.png)\n\n",
+                "Text [![WideLinked](https://example.com/b.png)](https://example.com)\n\n",
+                "Text ![SmallInline](https://example.com/c.png) ok",
+            ))
+            .render_image(
+                |InContext(image, _): &InContext<
+                    nsh_base::text_view::Image,
+                    nsh_base::TextViewImageContext,
+                >| {
+                    let width = if image.alt == "SmallInline" {
+                        80.0
+                    } else {
+                        1200.0
+                    };
+                    view()
+                        .test_id(&format!("card:{}", image.alt))
+                        .w(px(width))
+                        .max_w(relative(1.0))
+                        .child(view().w_full().aspect_ratio(2.0))
+                },
+            ),
+    )
+}
+
+#[test]
+fn an_apps_inline_image_is_at_most_as_wide_as_the_text() {
+    let mut app = Headless::start(EngineConfig::new(nsh_testing::windowed_root::<
+        WideInlineCustomImages,
+    >()))
+    .unwrap();
+    app.wait_for("label:SmallInline").unwrap();
+    for card in ["card:WideInline", "card:WideLinked"] {
+        let bounds = bounds_of(&app, card);
+        assert_eq!(bounds.size.width, px(300.0), "{card}: {bounds:?}");
+        assert_eq!(bounds.size.height, px(150.0), "{card}: {bounds:?}");
+    }
+    let small = bounds_of(&app, "card:SmallInline");
+    assert_eq!(small.size.width, px(80.0), "{small:?}");
+    assert_eq!(small.size.height, px(40.0), "{small:?}");
+}
+
 /// A named control as mounted for the platform, including its press handler.
 fn image_control(
     batch: &nsh_core::MountBatch,
@@ -1175,6 +1221,37 @@ mod streaming {
         if let Ok(path) = std::env::var("NSH_BENCH_ITEMS") {
             std::fs::write(path, counts).unwrap();
         }
+    }
+
+    #[cfg(feature = "math")]
+    fn formula_reply() -> String {
+        let mut text = String::new();
+        for i in 0..6 {
+            text.push_str(&format!(
+                "Section {i} derives $E = mc^2$, $x = \\frac{{-b \\pm \\sqrt{{b^2 - 4ac}}}}{{2a}}$, $\\int_0^\\infty e^{{-x^2}}\\,dx = \\frac{{\\sqrt{{\\pi}}}}{{2}}$, $\\lim_{{n \\to \\infty}} \\left(1 + \\frac{{1}}{{n}}\\right)^n = e$, $\\sum_{{n=1}}^{{\\infty}} \\frac{{1}}{{n^2}} = \\frac{{\\pi^2}}{{6}}$, $\\begin{{pmatrix}} 1 & 2 \\\\ 3 & 4 \\end{{pmatrix}}$, $\\mathbb{{R}}^n \\to \\mathcal{{L}}$, and $f(x) = \\begin{{cases}} x^2 & x \\geq 0 \\\\ -x & \\text{{otherwise}} \\end{{cases}}$ in one open paragraph before moving on.\n\n> Quoted check {i}: $E = mc^2$, $\\int_0^\\infty e^{{-x^2}}\\,dx = \\frac{{\\sqrt{{\\pi}}}}{{2}}$, $\\sum_{{n=1}}^{{\\infty}} \\frac{{1}}{{n^2}} = \\frac{{\\pi^2}}{{6}}$, and $x = \\frac{{-b \\pm \\sqrt{{b^2 - 4ac}}}}{{2a}}$ streamed across multiple chunks.\n\n$$\n\\sum_{{n=1}}^{{\\infty}} \\frac{{1}}{{n^2}} = \\frac{{\\pi^2}}{{6}}\n$$\n\n",
+            ));
+        }
+        text
+    }
+
+    /// `cargo test --release -p nsh-base --features math --test base
+    /// bench_text_view_formula_streaming -- --ignored --nocapture --test-threads=1`.
+    #[cfg(feature = "math")]
+    #[test]
+    #[ignore]
+    fn bench_text_view_formula_streaming() {
+        let source = formula_reply();
+        let (times, items) = stream(&source);
+        let ms = |d: &Duration| d.as_secs_f64() * 1000.0;
+        let total: f64 = times.iter().map(ms).sum();
+        let last = &times[times.len().saturating_sub(10)..];
+        let last: f64 = last.iter().map(ms).sum::<f64>() / last.len() as f64;
+        println!(
+            "formula stream ({} B, {} updates): {total:.1} ms total | {last:.3} ms last-10 avg | {} items",
+            source.len(),
+            times.len(),
+            items.iter().sum::<usize>()
+        );
     }
 
     /// The 400-row table and 400-item list of [`bench_text_view_streaming`]
@@ -4101,5 +4178,123 @@ fn a_table_at_its_column_floor_sum_does_not_overflow_its_inner_scroll_view() {
         "narrow table must still overflow to scroll: content={} frame={}",
         content.width.0,
         frame.size.width.0
+    );
+}
+
+#[test]
+fn ordered_list_indent_expands_for_multi_digit_markers() {
+    const MD: &str = "Heading anchor\n\n- Bullet item\n\n### One\n1. Single digit\n\n### Two\n12. Twelve item\n13. Thirteen item\n\n### Three\n100. Hundred item\n\n### Four\n1000. Thousand item";
+
+    #[component]
+    fn MultiDigitLists() -> impl IntoElement {
+        view()
+            .overflow_hidden()
+            .w(px(360.0))
+            .h(px(600.0))
+            .child(text_view().markdown(MD))
+    }
+
+    let mut config = EngineConfig::new(nsh_testing::windowed_root::<MultiDigitLists>());
+    config.environment.os = Os::MacOs;
+    let mut app = Headless::start(config).unwrap();
+    app.wait_for("text:Thousand item").unwrap();
+
+    let bounds =
+        |app: &mut Headless, selector: &str| app.screen().layout(selector).unwrap().unwrap().bounds;
+    let origin_x = bounds(&mut app, "text:Heading anchor").left().0;
+    let bullet_x = bounds(&mut app, "text:Bullet item").left().0 - origin_x;
+    let one_x = bounds(&mut app, "text:Single digit").left().0 - origin_x;
+    let twelve_x = bounds(&mut app, "text:Twelve item").left().0 - origin_x;
+    let thirteen_x = bounds(&mut app, "text:Thirteen item").left().0 - origin_x;
+    let hundred_x = bounds(&mut app, "text:Hundred item").left().0 - origin_x;
+    let thousand_x = bounds(&mut app, "text:Thousand item").left().0 - origin_x;
+
+    assert!((bullet_x - 21.0).abs() <= 1.0, "bullet indent: {bullet_x}");
+    assert!((one_x - 21.0).abs() <= 1.0, "1-digit indent: {one_x}");
+    assert!((twelve_x - 31.5).abs() <= 1.0, "2-digit indent: {twelve_x}");
+    assert!(
+        (thirteen_x - twelve_x).abs() <= 0.5,
+        "items in same list stay aligned: {twelve_x} vs {thirteen_x}"
+    );
+    assert!(
+        (hundred_x - 42.0).abs() <= 1.0,
+        "3-digit indent: {hundred_x}"
+    );
+    assert!(
+        (thousand_x - 52.5).abs() <= 1.0,
+        "4-digit indent: {thousand_x}"
+    );
+
+    let marker_1000 = bounds(&mut app, "text:1000.");
+    assert!(
+        marker_1000.size.width.0 >= 52.0,
+        "4-digit marker box widens to avoid wrapping: {marker_1000:?}"
+    );
+}
+
+#[test]
+fn streaming_ordered_list_widens_indent_when_crossing_ten_items() {
+    use nsh_base::text_view::MarkdownOptions;
+
+    #[component]
+    fn StreamingOrderedList() -> impl IntoElement {
+        let md = signal(SharedString::from(
+            "Anchor\n\n1. Alpha\n2. Bravo\n3. Charlie\n4. Delta\n5. Echo\n6. Foxtrot\n7. Golf\n8. Hotel\n9. India",
+        ));
+        view().flex_col().w(px(360.0)).h(px(600.0)).children([
+            view()
+                .test_id("grow-list")
+                .on_press(move || {
+                    md.set(SharedString::from(
+                        "Anchor\n\n1. Alpha\n2. Bravo\n3. Charlie\n4. Delta\n5. Echo\n6. Foxtrot\n7. Golf\n8. Hotel\n9. India\n10. Juliet\n11. Kilo",
+                    ));
+                })
+                .child(text("grow"))
+                .into_element(),
+            view()
+                .overflow_hidden()
+                .flex_1()
+                .child(
+                    text_view()
+                        .markdown(move || Some(md.get()))
+                        .options(MarkdownOptions {
+                            streaming: true,
+                            ..Default::default()
+                        }),
+                )
+                .into_element(),
+        ])
+    }
+
+    let mut config = EngineConfig::new(nsh_testing::windowed_root::<StreamingOrderedList>());
+    config.environment.os = Os::MacOs;
+    let mut app = Headless::start(config).unwrap();
+    app.wait_for("text:India").unwrap();
+
+    let bounds =
+        |app: &mut Headless, selector: &str| app.screen().layout(selector).unwrap().unwrap().bounds;
+    let origin_x = bounds(&mut app, "text:Anchor").left().0;
+    let alpha_before = bounds(&mut app, "text:Alpha").left().0 - origin_x;
+    assert!(
+        (alpha_before - 21.0).abs() <= 1.0,
+        "9-item streaming list keeps 1-digit indent: {alpha_before}"
+    );
+
+    app.press("id:grow-list").unwrap();
+    app.wait_for("text:Kilo").unwrap();
+
+    let alpha_after = bounds(&mut app, "text:Alpha").left().0 - origin_x;
+    let juliet = bounds(&mut app, "text:Juliet").left().0 - origin_x;
+    assert!(
+        (alpha_after - 31.5).abs() <= 1.0,
+        "earlier cached item widens reactively to 2-digit indent: {alpha_after}"
+    );
+    assert!(
+        (juliet - 31.5).abs() <= 1.0,
+        "10th item uses 2-digit indent: {juliet}"
+    );
+    assert!(
+        (alpha_after - juliet).abs() <= 0.5,
+        "all items stay aligned after streaming past 9: {alpha_after} vs {juliet}"
     );
 }

@@ -20,7 +20,10 @@ final class TextBox extends android.view.ViewGroup implements Node {
     // children, only inside it (`Decor.drawClipped`, `Decor.clipsOut`).
     @Override
     public void draw(android.graphics.Canvas canvas) {
-        decor.drawClipped(canvas, this, () -> super.draw(canvas));
+        decor.drawClipped(canvas, this, () -> {
+            decor.drawUnder(canvas, this);
+            super.draw(canvas);
+        });
     }
 
     /**
@@ -43,10 +46,42 @@ final class TextBox extends android.view.ViewGroup implements Node {
     /** An outer box shadow draws outside the bounds, and compositing the
      * view at alpha < 1 into the bounds-clipped offscreen buffer would cut
      * it; such a view reports no overlapping rendering, so the alpha
-     * applies per draw op and the shadow fades with the content. */
+     * applies per draw op and the shadow fades with the content.
+     *
+     * <p>A text that draws only its glyphs (no decor, span backgrounds,
+     * underlines, text shadow, inline views, selection or highlighted area)
+     * has nothing for them to overlap either: as a TextView without spans
+     * or background, it reports none, and its alpha applies to the glyphs
+     * without an offscreen layer on every frame it draws. */
     @Override
     public boolean hasOverlappingRendering() {
-        return !decor.hasOuterShadows();
+        if (decor.hasOuterShadows()) return false;
+        return overlaps
+                || decor.hasAnyDecoration()
+                || getChildCount() > 0
+                || areaStart >= 0
+                || colored
+                || transitioning
+                || getForeground() != null
+                || (getBackground() != null && getBackground() != decor);
+    }
+
+    /**
+     * Whether the text draws more than its glyphs where they could overlap ({@link #hasOverlappingRendering}): span
+     * backgrounds, underlines or strikethroughs, attachments, or a text shadow (not known before API 29: assumed).
+     */
+    private boolean overlaps = true;
+
+    private boolean overlaps(Layout layout) {
+        if (decorated || android.os.Build.VERSION.SDK_INT < 29 || layout.getPaint().getShadowLayerRadius() > 0) {
+            return true;
+        }
+        CharSequence text = layout.getText();
+        if (!(text instanceof android.text.Spanned)) return false;
+        android.text.Spanned spanned = (android.text.Spanned) text;
+        int length = text.length();
+        return spanned.getSpans(0, length, TextLayouts.Background.class).length > 0
+                || spanned.getSpans(0, length, android.text.style.ReplacementSpan.class).length > 0;
     }
 
     final int id;
@@ -78,8 +113,13 @@ final class TextBox extends android.view.ViewGroup implements Node {
         this.mounter = mounter;
         setWillNotDraw(false);
         setClipChildren(false);
-        setBackground(decor);
+        decor.decorate(this);
         setImportantForAccessibility(IMPORTANT_FOR_ACCESSIBILITY_YES);
+    }
+
+    @Override
+    protected boolean verifyDrawable(android.graphics.drawable.Drawable who) {
+        return who == decor || super.verifyDrawable(who);
     }
 
     @Override
@@ -108,28 +148,26 @@ final class TextBox extends android.view.ViewGroup implements Node {
         decor.applyPivot(this);
     }
 
-    // Selection (`selectable`): a long press selects the word under the
-    // finger and shows the floating toolbar (Copy, Select all, Share); the
-    // handles (popups, like TextView's, so they are not clipped and take
-    // their own touches) move its ends. Text that is not selectable pays
-    // nothing: no state, no listener, one check in onDraw.
+    // Selection: the selectable view the text is in selects ({@link SelectableView}), and a `selectable` text outside
+    // of one is an area of its own. Text that is not selectable pays nothing: no state, no listener, one check in
+    // onDraw.
 
     /** `selectable`. */
     private boolean selectable;
+    /** The area it is by itself, once touched. */
+    private SelectableView own;
     /** `selectable={false}`: out of selectable views too. */
     boolean excluded;
     /** It continues the text before it (`ViewProps.continues_text`: a wrapped line's later part). */
     boolean continuesText;
+    /** The line of its selectable view's document it shows ({@code ViewProps::document_line}), -1 none. */
+    int documentLine = -1;
     /** The selectable view whose gesture this touch is ({@link SelectableView}), if any. */
     private SelectableView areaGesture;
     /** What a selectable view has selected here (UTF-16 offsets), or -1. */
     private int areaStart = -1, areaEnd = -1;
     /** `selectionColor`: the highlight and the handles' tint; null: the theme's. */
     private Integer selectionColor;
-    /** The selection (UTF-16 offsets), or -1 when there is none. */
-    private int selStart = -1, selEnd = -1;
-    private android.view.ActionMode mode;
-    private SelectionHandle startHandle, endHandle;
     private android.graphics.Paint highlightPaint;
     // Made at first use, like the paints and paths below: most texts are
     // never selected or decorated, and a page mounts hundreds of them.
@@ -139,28 +177,16 @@ final class TextBox extends android.view.ViewGroup implements Node {
         if (selectionPath == null) selectionPath = new android.graphics.Path();
         return selectionPath;
     }
-    private float downX, downY;
-    /** The long press selected: the rest of the gesture moves the selection's end. */
-    private boolean extending;
-    /** The word the long press selected. */
-    private int anchorStart, anchorEnd;
-    private final Runnable longPress = this::selectWordAtDown;
-    private final android.view.ViewTreeObserver.OnPreDrawListener follow = () -> {
-        placeHandles();
-        return true;
-    };
 
     void setSelectable(boolean selectable, boolean excluded, Integer selectionColor) {
-        if (!selectable) clearSelection();
+        if (!selectable && own != null) own.clear();
         boolean recolor = !java.util.Objects.equals(this.selectionColor, selectionColor);
         this.selectable = selectable;
         this.excluded = excluded;
         this.selectionColor = selectionColor;
         if (recolor) {
             highlightPaint = null;
-            if (startHandle != null) startHandle.tint(selectionColor);
-            if (endHandle != null) endHandle.tint(selectionColor);
-            if (selStart >= 0 || areaStart >= 0) invalidate();
+            if (areaStart >= 0) invalidate();
         }
     }
 
@@ -244,174 +270,27 @@ final class TextBox extends android.view.ViewGroup implements Node {
     public boolean onTouchEvent(android.view.MotionEvent e) {
         // box-none: only its inline views take touches, never the text.
         if (pointerEvents == 2) return false;
-        // In a selectable view, the area selects (across its texts), not the text.
+        // In a selectable view, the area selects (across its texts); a text outside of one, by itself.
         if (e.getActionMasked() == android.view.MotionEvent.ACTION_DOWN) {
             areaGesture = excluded ? null : mounter.selectableViewOf(this);
+            if (areaGesture == null && selectable) {
+                if (own == null) own = new SelectableView(mounter, this, id);
+                areaGesture = own;
+            }
         }
         if (areaGesture != null) {
             forwardPress(e, areaGesture.selecting());
             forwardTaps(e, areaGesture.selecting());
             return areaGesture.onTextTouch(this, e);
         }
-        if (!selectable) return press != null && press.onTouchEvent(e);
-        forwardPress(e, extending);
-        forwardTaps(e, extending);
-        switch (e.getActionMasked()) {
-            case android.view.MotionEvent.ACTION_DOWN:
-                downX = e.getX();
-                downY = e.getY();
-                extending = false;
-                // A long press makes a new selection; a tap ends this one
-                // (`Mounter.touchUp`), a scroll keeps it.
-                removeCallbacks(longPress);
-                postDelayed(longPress, android.view.ViewConfiguration.getLongPressTimeout());
-                break;
-            case android.view.MotionEvent.ACTION_MOVE: {
-                if (extending) {
-                    // From the word first selected to the finger, either way.
-                    int offset = offsetAt(e.getX(), e.getY());
-                    if (offset >= 0 && offset < anchorStart) setSelection(offset, anchorEnd, false);
-                    else if (offset >= 0) setSelection(anchorStart, Math.max(offset, anchorEnd), false);
-                    break;
-                }
-                float slop = android.view.ViewConfiguration.get(getContext()).getScaledTouchSlop();
-                if (Math.hypot(e.getX() - downX, e.getY() - downY) > slop) removeCallbacks(longPress);
-                break;
-            }
-            case android.view.MotionEvent.ACTION_UP:
-            case android.view.MotionEvent.ACTION_CANCEL:
-                removeCallbacks(longPress);
-                if (extending) {
-                    extending = false;
-                    showToolbar();
-                }
-                break;
-            default:
-                break;
-        }
-        return true;
-    }
-
-    /** The long press: selects the word under the finger. */
-    private void selectWordAtDown() {
-        if (layout == null || layout.getText().length() == 0) return;
-        long hit = hitAt(downX, downY);
-        // The character under the finger: the one before a caret at a wrapped line's end.
-        int offset = TextLayouts.hitOffset(hit) - (TextLayouts.hitUpstream(hit) ? 1 : 0);
-        if (offset < 0) return;
-        CharSequence text = layout.getText();
-        int length = text.length();
-        int at = Math.min(offset, length - 1);
-        java.text.BreakIterator words = java.text.BreakIterator.getWordInstance();
-        words.setText(text.toString());
-        int start = words.preceding(at + 1), end = words.following(at);
-        if (start == java.text.BreakIterator.DONE) start = 0;
-        if (end == java.text.BreakIterator.DONE) end = length;
-        if (end <= start) end = Math.min(length, start + 1);
-        performHapticFeedback(android.view.HapticFeedbackConstants.LONG_PRESS);
-        // Scroll views around keep out of the rest of the gesture.
-        if (getParent() != null) getParent().requestDisallowInterceptTouchEvent(true);
-        extending = true;
-        anchorStart = start;
-        anchorEnd = end;
-        setSelection(start, end, false);
-    }
-
-    /** The caret nearest to ({@code x}, {@code y}) (view pixels): see {@link TextLayouts#hitTest}. */
-    private long hitAt(float x, float y) {
-        return TextLayouts.hitTest(layout, x - contentX, y - contentY, 1f);
-    }
-
-    /** The character offset nearest to ({@code x}, {@code y}) (view pixels), -1 without text. */
-    private int offsetAt(float x, float y) {
-        if (layout == null) return -1;
-        return TextLayouts.hitOffset(hitAt(x, y));
-    }
-
-    /** Selects [{@code start}, {@code end}); with {@code toolbar}, shows the toolbar too. */
-    private void setSelection(int start, int end, boolean toolbar) {
-        if (layout == null) return;
-        int length = layout.getText().length();
-        start = Math.max(0, Math.min(start, length));
-        end = Math.max(start, Math.min(end, length));
-        if (start == end) {
-            clearSelection();
-            return;
-        }
-        boolean was = selStart >= 0;
-        selStart = start;
-        selEnd = end;
-        if (!was) {
-            if (startHandle == null) {
-                SelectionHandle.Owner owner = new SelectionHandle.Owner() {
-                    @Override
-                    public void handleDown() {
-                        if (mode != null) mode.hide(android.view.ViewConfiguration.getDefaultActionModeHideDuration());
-                    }
-
-                    @Override
-                    public void handleMoved(boolean start, float x, float y) {
-                        dragHandle(start, x, y);
-                    }
-
-                    @Override
-                    public void handleUp() {
-                        showToolbar();
-                    }
-                };
-                startHandle = new SelectionHandle(this, true, selectionColor, owner);
-                endHandle = new SelectionHandle(this, false, selectionColor, owner);
-            }
-            getViewTreeObserver().addOnPreDrawListener(follow);
-            // One selection per surface.
-            if (mounter.selectedArea != null) mounter.selectedArea.clear();
-            mounter.selectedText = this;
-            mounter.keepSelection();
-            mounter.updateBack();
-        }
-        placeHandles();
-        if (toolbar) showToolbar();
-        else if (mode != null) mode.invalidateContentRect();
-        invalidate();
-    }
-
-    /** Ends the selection, its handles and its toolbar. */
-    void clearSelection() {
-        removeCallbacks(longPress);
-        if (selStart < 0) return;
-        selStart = selEnd = -1;
-        extending = false;
-        startHandle.dismiss();
-        endHandle.dismiss();
-        getViewTreeObserver().removeOnPreDrawListener(follow);
-        if (mounter.selectedText == this) {
-            mounter.selectedText = null;
-            mounter.updateBack();
-        }
-        android.view.ActionMode m = mode;
-        mode = null;
-        if (m != null) m.finish();
-        invalidate();
-    }
-
-    /** Whether the screen point is on this view or one of its handles. */
-    boolean selectionContains(float rawX, float rawY) {
-        if (startHandle != null && (startHandle.contains(rawX, rawY) || endHandle.contains(rawX, rawY))) return true;
-        int[] at = new int[2];
-        getLocationOnScreen(at);
-        return rawX >= at[0] && rawX < at[0] + getWidth() && rawY >= at[1] && rawY < at[1] + getHeight();
+        return press != null && press.onTouchEvent(e);
     }
 
     @Override
     protected void onDetachedFromWindow() {
-        clearSelection();
+        if (own != null) own.clear();
         if (mounter.selectedArea != null) mounter.selectedArea.textChanged(this);
         super.onDetachedFromWindow();
-    }
-
-    /** The selected text as a copy gives it ({@link #copied}). */
-    private String selectedText() {
-        return copied(selStart, selEnd);
     }
 
     /**
@@ -422,133 +301,6 @@ final class TextBox extends android.view.ViewGroup implements Node {
     String copied(int start, int end) {
         if (layout == null) return "";
         return TextLayouts.copied(layout.getText(), start, end, copyAt, copyTexts);
-    }
-
-    private void showToolbar() {
-        if (selStart < 0) return;
-        if (mode != null) {
-            mode.invalidateContentRect();
-            mode.hide(0);
-            return;
-        }
-        mode = startActionMode(new android.view.ActionMode.Callback2() {
-            @Override
-            public boolean onCreateActionMode(android.view.ActionMode m, android.view.Menu menu) {
-                menu.add(android.view.Menu.NONE, android.R.id.copy, 0, android.R.string.copy)
-                        .setAlphabeticShortcut('c');
-                menu.add(android.view.Menu.NONE, android.R.id.selectAll, 1, android.R.string.selectAll)
-                        .setAlphabeticShortcut('a');
-                // The system's own "Share" label (TextView's), not in the public resources;
-                // without it there is no item (labels are never NSH's own words).
-                android.content.res.Resources system = android.content.res.Resources.getSystem();
-                int share = system.getIdentifier("share", "string", "android");
-                if (share != 0) menu.add(android.view.Menu.NONE, android.R.id.shareText, 2, system.getString(share));
-                return true;
-            }
-
-            @Override
-            public boolean onPrepareActionMode(android.view.ActionMode m, android.view.Menu menu) {
-                boolean all = layout != null && selStart == 0 && selEnd == layout.getText().length();
-                menu.findItem(android.R.id.selectAll).setVisible(!all);
-                return true;
-            }
-
-            @Override
-            public boolean onActionItemClicked(android.view.ActionMode m, android.view.MenuItem item) {
-                if (selStart < 0) return false;
-                int itemId = item.getItemId();
-                if (itemId == android.R.id.copy) {
-                    // A selection of hidden characters only leaves the
-                    // clipboard as it is.
-                    String copied = selectedText();
-                    if (!copied.isEmpty()) SystemUi.setClipboard(getContext(), copied);
-                    clearSelection();
-                    return true;
-                }
-                if (itemId == android.R.id.selectAll) {
-                    setSelection(0, layout.getText().length(), false);
-                    m.invalidate();
-                    return true;
-                }
-                if (itemId == android.R.id.shareText) {
-                    android.content.Intent send = new android.content.Intent(android.content.Intent.ACTION_SEND)
-                            .setType("text/plain")
-                            .putExtra(android.content.Intent.EXTRA_TEXT, selectedText());
-                    android.content.Intent chooser = android.content.Intent.createChooser(send, null);
-                    if (SystemUi.activity(getContext()) == null) {
-                        chooser.addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK);
-                    }
-                    try {
-                        getContext().startActivity(chooser);
-                    } catch (android.content.ActivityNotFoundException ignored) {
-                        // Nothing can share text.
-                    }
-                    clearSelection();
-                    return true;
-                }
-                return false;
-            }
-
-            @Override
-            public void onDestroyActionMode(android.view.ActionMode m) {
-                // Closed by the system (back, a tap elsewhere): the selection goes too.
-                if (mode == m) {
-                    mode = null;
-                    clearSelection();
-                }
-            }
-
-            @Override
-            public void onGetContentRect(android.view.ActionMode m, View view, android.graphics.Rect out) {
-                if (layout == null || selStart < 0) {
-                    out.set(0, 0, getWidth(), getHeight());
-                    return;
-                }
-                android.graphics.RectF bounds = new android.graphics.RectF();
-                android.graphics.Path path = selectionPath();
-                geometry().getSelectionPath(selStart, selEnd, path);
-                path.computeBounds(bounds, true);
-                out.set(Math.round(contentX + bounds.left), Math.round(contentY + bounds.top),
-                        Math.round(contentX + bounds.right), Math.round(contentY + bounds.bottom));
-            }
-        }, android.view.ActionMode.TYPE_FLOATING);
-    }
-
-    /** Puts the handles at the selection's ends (or hides them while the text is off screen). */
-    private void placeHandles() {
-        if (selStart < 0 || layout == null || !isAttachedToWindow()) return;
-        if (!isShown()) {
-            startHandle.dismiss();
-            endHandle.dismiss();
-            return;
-        }
-        int[] at = new int[2];
-        getLocationInWindow(at);
-        Layout layout = geometry();
-        int startLine = layout.getLineForOffset(selStart);
-        startHandle.place(at[0] + contentX + layout.getPrimaryHorizontal(selStart),
-                at[1] + contentY + layout.getLineBottom(startLine));
-        int endLine = layout.getLineForOffset(selEnd);
-        float endX;
-        if (endLine > 0 && selEnd == layout.getLineStart(endLine)) {
-            // The selection ends at a line break: its handle stays on the line it covers.
-            endLine--;
-            endX = layout.getLineRight(endLine);
-        } else {
-            endX = layout.getPrimaryHorizontal(selEnd);
-        }
-        endHandle.place(at[0] + contentX + endX, at[1] + contentY + layout.getLineBottom(endLine));
-    }
-
-    /** A handle moved to the window point ({@code x}, {@code y}): its line bottom. */
-    private void dragHandle(boolean start, float x, float y) {
-        int[] at = new int[2];
-        getLocationInWindow(at);
-        // Just above the line's bottom: the line the handle hangs from.
-        int offset = offsetAt(x - at[0], y - at[1] - 2 * getResources().getDisplayMetrics().density);
-        if (offset < 0 || selStart < 0) return;
-        if (start) setSelection(Math.min(offset, selEnd - 1), selEnd, false);
-        else setSelection(selStart, Math.max(offset, selStart + 1), false);
     }
 
     @Override
@@ -634,7 +386,7 @@ final class TextBox extends android.view.ViewGroup implements Node {
     void setLayout(Layout layout, float x, float y, float width, float height) {
         boolean changed = this.layout == null || !android.text.TextUtils.equals(this.layout.getText(), layout.getText());
         // New text: the selection's offsets mean nothing in it.
-        if (selStart >= 0 && changed) clearSelection();
+        if (changed && own != null) own.clear();
         if (changed && mounter.selectedArea != null) mounter.selectedArea.textChanged(this);
         this.layout = layout;
         this.contentX = x;
@@ -651,6 +403,7 @@ final class TextBox extends android.view.ViewGroup implements Node {
         CharSequence text = layout.getText();
         decorated = text instanceof android.text.Spanned
                 && ((android.text.Spanned) text).getSpans(0, text.length(), TextLayouts.Decoration.class).length > 0;
+        overlaps = overlaps(layout);
         ink = measureInk(shown);
         invalidate();
         // Directly, as `Box.reportInside` does: the invalidation of an empty text, or one out of a window, reaches no
@@ -745,14 +498,13 @@ final class TextBox extends android.view.ViewGroup implements Node {
      */
     boolean drawsInside() {
         float[] k = ink;
-        if (k == null || getChildCount() > 0 || selStart >= 0 || areaStart >= 0 || !decor.drawsInside()) return false;
+        if (k == null || getChildCount() > 0 || areaStart >= 0 || !decor.drawsInside()) return false;
         return k[0] >= 0 && k[1] >= 0 && k[2] <= getWidth() && k[3] <= getHeight();
     }
 
     /**
      * Whether {@link #onDraw}'s text may draw in {@code [rx0, ry0, rx1, ry1]} in local coords: its clip rect (an em
-     * above the box to the last shown line, and an em below it when the text has decorations), or, when the text is
-     * not cut, its lines and an em above and below them.
+     * above the box to the last shown line), or, when the text is not cut, its lines and an em above and below them.
      */
     boolean textIntersects(float rx0, float ry0, float rx1, float ry1) {
         if (layout == null) return false;
@@ -763,9 +515,6 @@ final class TextBox extends android.view.ViewGroup implements Node {
         y0 -= em;
         if (!cut) {
             y1 = Math.max(y1, contentY + layout.getLineTop(layout.getLineCount())) + em;
-        } else if (decorated) {
-            // An underline below the last line shown's descenders (`drawDecorations`).
-            y1 += em;
         }
         return x1 > rx0 && x0 < rx1 && y1 > ry0 && y0 < ry1;
     }
@@ -779,16 +528,27 @@ final class TextBox extends android.view.ViewGroup implements Node {
         // StaticLayout lays out), do not draw. Text that is not cut is not
         // clipped: its glyphs may reach past the box (see `cut`). Lines are
         // cut at the bottom only: the first line's accents may rise past the top.
-        // Decorations are not clipped with them (`drawDecorations`): an
-        // underline below the descenders of the last line shown reaches
-        // past `shownHeight`.
         int clipped = canvas.save();
         if (cut) clipShown(canvas);
         drawBackgrounds(canvas);
-        if (selStart >= 0) highlight(canvas, selStart, selEnd);
-        else if (areaStart >= 0) highlight(canvas, Math.min(areaStart, layout.getText().length()),
+        if (areaStart >= 0) highlight(canvas, Math.min(areaStart, layout.getText().length()),
                 Math.min(areaEnd, layout.getText().length()));
         canvas.restoreToCount(clipped);
+        if (decor.clipsBackgroundToText()) {
+            // `backgroundClip: "text"`: the glyphs drawn into a layer, then the
+            // background (fill, gradients over the whole box) kept where they
+            // drew. The text draws over it in its own color, as in CSS.
+            float em = layout.getPaint().getTextSize();
+            int saved = canvas.saveLayer(-em, -em, Math.max(contentWidth, layout.getWidth()) + em,
+                    Math.max(shownHeight, layout.getLineTop(layout.getLineCount())) + em, null);
+            int lines = canvas.save();
+            if (cut) clipShown(canvas);
+            TextLayouts.drawCoverage(layout, canvas);
+            canvas.restoreToCount(lines);
+            canvas.translate(-contentX, -contentY);
+            decor.drawClippedBackground(canvas);
+            canvas.restoreToCount(saved);
+        }
         if (colored || transitioning) {
             // An animated `color`, or a transition of the text's color: the
             // text drawn as is into a layer, then painted over in the color
@@ -971,23 +731,19 @@ final class TextBox extends android.view.ViewGroup implements Node {
         canvas.clipRect(0, -layout.getPaint().getTextSize(), Math.max(contentWidth, layout.getWidth()), shownHeight);
     }
 
-    /** The glyphs, clipped to the lines shown, then their decorations. */
+    /** The glyphs and their decorations, clipped to the lines shown. */
     private void drawText(Canvas canvas) {
-        if (cut) {
-            int saved = canvas.save();
-            clipShown(canvas);
-            layout.draw(canvas);
-            canvas.restoreToCount(saved);
-        } else {
-            layout.draw(canvas);
-        }
+        int saved = canvas.save();
+        if (cut) clipShown(canvas);
+        layout.draw(canvas);
         drawDecorations(canvas);
+        canvas.restoreToCount(saved);
     }
 
     /**
-     * Underlines and strikethroughs, across the lines each run covers. When the lines are cut ({@link #cut}), only
-     * those of lines shown draw: a whole line's unclipped, so an underline below the descenders of the last one
-     * stays whole; a line the box cuts through clipped as its glyphs are.
+     * Underlines and strikethroughs, across the lines each run covers, clipped as the glyphs are ({@link #drawText}).
+     * A solid underline sits where the browser puts it ({@link #autoUnderlineTop}) and breaks where glyph ink crosses
+     * it ({@link #skipInkLine}).
      */
     private void drawDecorations(Canvas canvas) {
         CharSequence text = layout.getText();
@@ -997,6 +753,7 @@ final class TextBox extends android.view.ViewGroup implements Node {
         if (decorations.length == 0) return;
         if (decorationPaint == null) decorationPaint = new android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG);
         int lines = layout.getLineCount();
+        float density = getResources().getDisplayMetrics().density;
         for (TextLayouts.Decoration d : decorations) {
             int start = spanned.getSpanStart(d), end = spanned.getSpanEnd(d);
             decorationPaint.setColor(d.color);
@@ -1020,9 +777,8 @@ final class TextBox extends android.view.ViewGroup implements Node {
             for (int line = layout.getLineForOffset(start); line < lines; line++) {
                 int lineStart = layout.getLineStart(line), lineEnd = layout.getLineVisibleEnd(line);
                 if (lineStart >= end) break;
-                // Past the lines shown; or through one the box cuts (a pixel of slack, as for `cut`).
+                // Past the lines shown (clipped away).
                 if (cut && layout.getLineTop(line) >= shownHeight) break;
-                boolean through = cut && layout.getLineBottom(line) > shownHeight + 1;
                 int a = Math.max(start, lineStart), b = Math.min(end, lineEnd);
                 if (a >= b) continue;
                 float x1 = layout.getPrimaryHorizontal(a);
@@ -1030,93 +786,193 @@ final class TextBox extends android.view.ViewGroup implements Node {
                 if (layout.getParagraphDirection(line) < 0 && b >= lineEnd) x2 = layout.getLineLeft(line);
                 // A shifted run's lines go with its glyphs.
                 float baseline = layout.getLineBaseline(line) - d.shiftPx;
-                int saved = through ? canvas.save() : -1;
-                if (through) clipShown(canvas);
                 if (d.underline) {
-                    float y = baseline + (Float.isNaN(d.offsetPx)
-                            ? underlineBelow(spanned, a, b, d.sizePx, thickness) : d.offsetPx + thickness / 2);
-                    line(canvas, d.style, x1, x2, y, thickness);
+                    float y = baseline + (Float.isNaN(d.offsetPx) ? autoUnderlineTop(thickness, density) : d.offsetPx) + thickness / 2;
+                    if (d.style == 0) skipInkLine(canvas, spanned, line, a, b, x1, x2, baseline, y, thickness, d.sizePx);
+                    else line(canvas, d.style, x1, x2, y, thickness);
                 }
                 if (d.strike) line(canvas, d.style, x1, x2, baseline - d.sizePx * 0.27f, thickness);
-                if (through) canvas.restoreToCount(saved);
             }
         }
     }
 
-    /** The paint {@link #underlineBelow} measures with, apart from the layout's, which it leaves alone. */
-    private static final android.text.TextPaint DESCENDER_PAINT = new android.text.TextPaint();
-    private static final android.graphics.Rect DESCENDER_BOUNDS = new android.graphics.Rect();
-    /** How far the ink of {@code g j p q y} reaches below the baseline, by typeface, size and style. */
-    private static final java.util.HashMap<DescenderKey, Float> DESCENDERS = new java.util.HashMap<>();
+    /**
+     * How far below the baseline the top of an underline {@code thicknessPx} thick goes without an offset, in px:
+     * {@code max(1, ceil(thickness / 2))} points, as WebKit draws {@code text-underline-position: auto}
+     * ({@code nsh_core::TextDecoration::auto_underline}; the thickness without one of its own is a sixteenth of the
+     * size).
+     */
+    static float autoUnderlineTop(float thicknessPx, float density) {
+        return Math.max(1f, (float) Math.ceil(thicknessPx / density / 2)) * density;
+    }
 
-    /** What the descender of {@link #underlineBelow} depends on: the run's typeface, size, synthetic bold or slant, variations and features. */
-    private static final class DescenderKey {
+    /** The paint {@link #inkCrossings} shapes runs with, apart from the layout's, which it leaves alone. */
+    private static final android.text.TextPaint INK_PAINT = new android.text.TextPaint();
+    private static final android.graphics.Path INK_GLYPH = new android.graphics.Path();
+    private static final android.graphics.Path INK_BAND = new android.graphics.Path();
+    private static final android.graphics.RectF INK_BOUNDS = new android.graphics.RectF();
+    /** {@link #segmentInk}'s results, by font, text, band and direction; cleared when full. UI thread only. */
+    private static final java.util.HashMap<InkKey, float[]> INKS = new java.util.HashMap<>();
+
+    /** What the ink of a segment crossing an underline's band depends on: its font, text, band and direction. */
+    private static final class InkKey {
         final android.graphics.Typeface typeface;
-        final float size, skew;
-        final boolean bold;
-        final String variation, features;
+        final float size, skew, spacing, top, bottom;
+        final boolean bold, rtl;
+        final String variation, features, text;
 
-        DescenderKey(android.text.TextPaint p) {
+        InkKey(android.text.TextPaint p, String text, float top, float bottom, boolean rtl) {
             typeface = p.getTypeface();
             size = p.getTextSize();
             skew = p.getTextSkewX();
+            spacing = p.getLetterSpacing();
             bold = p.isFakeBoldText();
             variation = p.getFontVariationSettings();
             features = p.getFontFeatureSettings();
+            this.text = text;
+            this.top = top;
+            this.bottom = bottom;
+            this.rtl = rtl;
         }
 
         @Override
         public boolean equals(Object o) {
-            if (!(o instanceof DescenderKey)) return false;
-            DescenderKey k = (DescenderKey) o;
-            return typeface == k.typeface && size == k.size && skew == k.skew && bold == k.bold
+            if (!(o instanceof InkKey)) return false;
+            InkKey k = (InkKey) o;
+            return typeface == k.typeface && size == k.size && skew == k.skew && spacing == k.spacing
+                    && top == k.top && bottom == k.bottom && bold == k.bold && rtl == k.rtl && text.equals(k.text)
                     && java.util.Objects.equals(variation, k.variation) && java.util.Objects.equals(features, k.features);
         }
 
         @Override
         public int hashCode() {
             int h = System.identityHashCode(typeface) * 31 + Float.floatToIntBits(size);
-            h = h * 31 + Float.floatToIntBits(skew) + (bold ? 1 : 0);
+            h = h * 31 + Float.floatToIntBits(skew) + Float.floatToIntBits(spacing) * 3 + (bold ? 1 : 0) + (rtl ? 2 : 0);
+            h = h * 31 + Float.floatToIntBits(top) * 7 + Float.floatToIntBits(bottom);
+            h = h * 31 + text.hashCode();
             return h * 31 + java.util.Objects.hashCode(variation) * 7 + java.util.Objects.hashCode(features);
         }
     }
 
+    /** The x ranges, in pairs, where glyph ink crosses the band {@link #inkCrossings} measured last. */
+    private float[] inkXs = new float[16];
+    private int inkCount;
+
     /**
-     * How far below the baseline the center of a solid underline of {@code thickness} px goes under
-     * [{@code a}, {@code b}) of {@code spanned}, {@code sizePx} big: its usual place (center 0.11 em down), moved below
-     * the ink of {@code g j p q y} in the run's own fonts (their spans' typeface and weight applied; the deepest, when
-     * the run changes font) with a gap of the thickness, at least a point, as
-     * {@code nsh_core::TextDecoration::underline_top} places it on every backend, instead of crossing the descenders.
+     * A solid underline {@code thickness} px thick centered on {@code y}, under [{@code a}, {@code b}) of
+     * {@code line} from {@code x1} to {@code x2}, broken where the glyphs' ink crosses it, as browsers draw
+     * {@code text-decoration-skip-ink: auto}: the band is the line and half a pad (0.08 em of the run's
+     * {@code sizePx}) above and below it, each crossing widened by the pad on both sides
+     * ({@link TextLayouts.Decoration#skipInk}), pieces under half a point dropped.
      */
-    private float underlineBelow(android.text.Spanned spanned, int a, int b, float sizePx, float thickness) {
-        float descender = 0;
-        for (int at = a; at < b; ) {
-            int next = spanned.nextSpanTransition(at, b, android.text.style.MetricAffectingSpan.class);
-            android.text.TextPaint tp = DESCENDER_PAINT;
-            tp.set(layout.getPaint());
-            for (android.text.style.MetricAffectingSpan span
-                    : spanned.getSpans(at, next, android.text.style.MetricAffectingSpan.class)) {
-                span.updateMeasureState(tp);
-            }
-            tp.setTextSize(sizePx);
-            descender = Math.max(descender, descender(tp));
-            at = next;
-        }
+    private void skipInkLine(Canvas canvas, android.text.Spanned spanned, int line, int a, int b, float x1, float x2,
+                             float baseline, float y, float thickness, float sizePx) {
+        float pad = sizePx * 0.08f;
+        float top = y - baseline - thickness / 2, bottom = y - baseline + thickness / 2;
+        inkCrossings(spanned, line, a, b, top, bottom);
         float point = getResources().getDisplayMetrics().density;
-        return TextLayouts.Decoration.underlineTop(sizePx * 0.11f - thickness / 2, thickness, descender, point) + thickness / 2;
+        float[] pieces = TextLayouts.Decoration.skipInk(Math.min(x1, x2), Math.max(x1, x2), inkXs, inkCount, pad,
+                point / 2);
+        for (int i = 0; i < pieces.length; i += 2) canvas.drawLine(pieces[i], y, pieces[i + 1], y, decorationPaint);
     }
 
-    /** How far the ink of {@code g j p q y} in {@code tp}'s font reaches below the baseline: measured once per font. */
-    private static float descender(android.text.TextPaint tp) {
-        DescenderKey key = new DescenderKey(tp);
-        Float descender = DESCENDERS.get(key);
-        if (descender == null) {
-            if (DESCENDERS.size() >= 64) DESCENDERS.clear();
-            tp.getTextBounds("gjpqy", 0, 5, DESCENDER_BOUNDS);
-            descender = (float) DESCENDER_BOUNDS.bottom;
-            DESCENDERS.put(key, descender);
+    /**
+     * Collects into {@link #inkXs} where the glyphs of [{@code a}, {@code b}) of {@code line} have ink between
+     * {@code top} and {@code bottom} px below the baseline: by runs of one font (their spans' typeface, size and
+     * weight applied) and one direction, each placed where the layout puts it. Attachments and hidden runs have none.
+     */
+    private void inkCrossings(android.text.Spanned spanned, int line, int a, int b, float top, float bottom) {
+        inkCount = 0;
+        boolean paragraphRtl = layout.getParagraphDirection(line) < 0;
+        for (int at = a; at < b; ) {
+            int next = Math.min(spanned.nextSpanTransition(at, b, android.text.style.MetricAffectingSpan.class),
+                    spanned.nextSpanTransition(at, b, TextLayouts.Hidden.class));
+            boolean inkless = spanned.getSpans(at, next, android.text.style.ReplacementSpan.class).length > 0
+                    || spanned.getSpans(at, next, TextLayouts.Hidden.class).length > 0;
+            if (!inkless) {
+                android.text.TextPaint tp = INK_PAINT;
+                tp.set(layout.getPaint());
+                for (android.text.style.MetricAffectingSpan span
+                        : spanned.getSpans(at, next, android.text.style.MetricAffectingSpan.class)) {
+                    span.updateMeasureState(tp);
+                }
+                for (int s = at; s < next; ) {
+                    boolean rtl = layout.isRtlCharAt(s);
+                    int e = s + 1;
+                    while (e < next && layout.isRtlCharAt(e) == rtl) e++;
+                    // The segment's leading edge: where its direction's caret goes at its start.
+                    float origin = rtl == paragraphRtl ? layout.getPrimaryHorizontal(s) : layout.getSecondaryHorizontal(s);
+                    float[] ink = segmentInk(tp, spanned.subSequence(s, e).toString(), top, bottom, rtl);
+                    for (int i = 0; i < ink.length; i += 2) {
+                        if (rtl) addInk(origin - ink[i + 1], origin - ink[i]);
+                        else addInk(origin + ink[i], origin + ink[i + 1]);
+                    }
+                    s = e;
+                }
+            }
+            at = next;
         }
-        return descender;
+    }
+
+    private void addInk(float left, float right) {
+        if (inkCount + 2 > inkXs.length) inkXs = java.util.Arrays.copyOf(inkXs, inkXs.length * 2);
+        inkXs[inkCount++] = left;
+        inkXs[inkCount++] = right;
+    }
+
+    /**
+     * Where the glyphs of {@code text} in {@code tp}'s font have ink between {@code top} and {@code bottom} px below
+     * the baseline, in pairs of distances from its leading edge ({@code rtl}: from its right): each character
+     * cluster's outline at its advance, intersected with the band. Cached.
+     */
+    private static float[] segmentInk(android.text.TextPaint tp, String text, float top, float bottom, boolean rtl) {
+        InkKey key = new InkKey(tp, text, top, bottom, rtl);
+        float[] ink = INKS.get(key);
+        if (ink != null) return ink;
+        int n = text.length();
+        float[] widths = new float[n];
+        tp.getTextWidths(text, 0, n, widths);
+        float total = 0;
+        for (float w : widths) total += w;
+        float em = tp.getTextSize();
+        float[] found = new float[8];
+        int count = 0;
+        float advance = 0;
+        for (int i = 0; i < n; ) {
+            // A cluster: a character and those after it with no advance of their own (marks, surrogates, ligatures).
+            int j = i + 1;
+            while (j < n && widths[j] == 0) j++;
+            float width = 0;
+            for (int k = i; k < j; k++) width += widths[k];
+            boolean blank = true;
+            for (int k = i; k < j && blank; k++) blank = Character.isWhitespace(text.charAt(k));
+            // A full-em cluster (CJK, kana, hangul, full-width forms) is drawn over, as WebKit draws ideographic
+            // scripts (`nsh_core::SkipInk::draws_over`).
+            boolean over = em > 0 && width >= em * 0.9f;
+            if (!blank && !over) {
+                // Laid out left to right from 0: an RTL cluster's place mirrors within the segment.
+                float x = rtl ? total - advance - width : advance;
+                INK_GLYPH.reset();
+                tp.getTextPath(text, i, j, x, 0, INK_GLYPH);
+                INK_BAND.reset();
+                INK_BAND.addRect(x - em, top, x + width + em, bottom, android.graphics.Path.Direction.CW);
+                if (INK_GLYPH.op(INK_BAND, android.graphics.Path.Op.INTERSECT) && !INK_GLYPH.isEmpty()) {
+                    INK_GLYPH.computeBounds(INK_BOUNDS, true);
+                    if (INK_BOUNDS.right > INK_BOUNDS.left) {
+                        if (count + 2 > found.length) found = java.util.Arrays.copyOf(found, found.length * 2);
+                        // From the leading edge.
+                        found[count++] = rtl ? total - INK_BOUNDS.right : INK_BOUNDS.left;
+                        found[count++] = rtl ? total - INK_BOUNDS.left : INK_BOUNDS.right;
+                    }
+                }
+            }
+            advance += width;
+            i = j;
+        }
+        ink = java.util.Arrays.copyOf(found, count);
+        if (INKS.size() >= 256) INKS.clear();
+        INKS.put(key, ink);
+        return ink;
     }
 
     /** One decoration line centered on {@code y}. */

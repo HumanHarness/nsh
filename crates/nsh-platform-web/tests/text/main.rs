@@ -32,26 +32,67 @@ mod animation;
 #[path = "../../src/browser/handles.rs"]
 mod handles;
 
+#[path = "../../src/encode/transform.rs"]
+mod transform;
+
 /// What `animation.rs` writes through (`src/encode.rs` needs the browser):
 /// the `["a", view, prop, value]` items it makes, in order.
 mod encode {
-    use nsh_core::{Color, Transform};
+    use nsh_core::Color;
 
+    pub(crate) use crate::transform::{css_transform, inline_transform};
+
+    /// The `["a", ...]` items, then the `["w", ...]` hand-offs as the
+    /// browser batch would write them.
     #[derive(Default)]
-    pub(crate) struct Out(pub(crate) Vec<(u32, String, String)>);
+    pub(crate) struct Out(pub(crate) Vec<(u32, String, String)>, Vec<String>);
 
     impl Out {
+        pub(crate) fn new() -> Self {
+            Self::default()
+        }
+
         pub(crate) fn animation(&mut self, id: u32, prop: &str, value: &str) {
             self.0.push((id, prop.to_owned(), value.to_owned()));
         }
+
+        pub(crate) fn handoff(&mut self, id: u32, start: f64, ms: f64, keyframes: &str) {
+            let kf = if keyframes.is_empty() {
+                "null"
+            } else {
+                keyframes
+            };
+            self.1
+                .push(format!("[\"w\",{id},{},{},{kf}]", num(start), num(ms)));
+        }
+
+        pub(crate) fn finish(self) -> String {
+            format!("[{}]", self.1.join(","))
+        }
+    }
+
+    fn num(v: f64) -> String {
+        if v.fract() == 0.0 {
+            format!("{}", v as i64)
+        } else {
+            format!("{v}")
+        }
+    }
+
+    pub(crate) fn push_str(out: &mut String, v: &str) {
+        out.push('"');
+        for c in v.chars() {
+            match c {
+                '"' => out.push_str("\\\""),
+                '\\' => out.push_str("\\\\"),
+                c => out.push(c),
+            }
+        }
+        out.push('"');
     }
 
     pub(crate) fn css_color(c: Color) -> String {
         format!("#{:08x}", c.0)
-    }
-
-    pub(crate) fn css_transform(_: &Transform, value: impl Fn(usize) -> Option<f32>) -> String {
-        format!("{:?}", value(0))
     }
 }
 

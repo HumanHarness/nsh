@@ -150,6 +150,48 @@ function App() {
 mount(App);
 "#;
 
+/// An overlay under a strip at the top of a short surface: it is taller
+/// than the room below the strip, so it shows past the surface's bottom
+/// edge when the surface is embedded in part of its window.
+const OVERLAY_PAST_THE_SURFACE: &str = r#"
+import { Overlay, mount, signal, View, type ViewRef } from "nsh";
+import { Input } from "nsh/base";
+
+function App() {
+  const text = signal("none");
+  const pressed = (name: string) => text.set(`${text()} ${name}`);
+  let anchor: ViewRef | undefined;
+  return (
+    <View style={{ flex: 1 }}>
+      <View ref={anchor} style={{ width: 60, height: 20 }} />
+      <Input autoFocus value={text()} onChange={({ value }) => text.set(value)} style={{ height: 30 }} />
+      <Overlay anchor={anchor} placement="bottom" align="start" onPressOutside={() => pressed("outside")}>
+        <View focusable={false} onPress={() => pressed("overlay")} style={{ width: 120, height: 120 }} />
+      </Overlay>
+    </View>
+  );
+}
+mount(App);
+"#;
+
+/// A host that gives its surface a 300 x 80 strip 100 points down its
+/// window, as an app's panel.
+struct PanelHost {
+    view: Entity<AppView>,
+}
+
+impl gpui::Render for PanelHost {
+    fn render(&mut self, _: &mut Window, _: &mut gpui::Context<Self>) -> impl IntoElement {
+        use gpui::{ParentElement as _, px};
+        div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .child(div().h(px(100.0)))
+            .child(div().w(px(300.0)).h(px(80.0)).child(self.view.clone()))
+    }
+}
+
 /// A host view around a surface that holds the window's focus itself,
 /// as an embedding app's own widgets do.
 struct Host {
@@ -251,8 +293,13 @@ fn plain_js_root_respects_inline_opt_in(cx: &mut TestAppContext) {
     let code = nsh_bundler::compile_module(
         "App.tsx",
         r#"
-import { mount, platform, View } from "nsh";
-mount(() => <View style={{ height: platform.idiom === "desktop" ? 96 : 0, flexShrink: 0 }} />);
+import { createAnimatedValue, mount, platform, View } from "nsh";
+function App() {
+  const x = createAnimatedValue(0);
+  void x.timing(100, { duration: 60_000 });
+  return <View testID="animated" style={{ height: platform.idiom === "desktop" ? 96 : 0, flexShrink: 0, transform: [{ translateX: x }] }} />;
+}
+mount(App);
 "#,
         &[],
     )
@@ -297,11 +344,54 @@ mount(() => <View style={{ height: platform.idiom === "desktop" ? 96 : 0, flexSh
             let view = host.read_with(cx, |host, _| host.0.clone());
             let height = view.read_with(cx, |view, _| view.content_height());
             let count = cx.windows().len();
+            let (animating, wants_frames) = view.read_with(cx, |view, _| {
+                let surface = view.surface();
+                let animating = surface.anim.borrow().animating();
+                let wants_frames = surface.wants_frames();
+                let root = if inline {
+                    surface.root.clone()
+                } else {
+                    let id = surface.windows.borrow()[0].id;
+                    crate::window::root_view(surface, id).unwrap()
+                };
+                let demand = || {
+                    surface.anim.borrow().invalidate_visibility();
+                    surface.wants_frames()
+                };
+                root.state_mut().style.hidden = true;
+                assert!(!demand(), "a hidden root must not request animation frames");
+                root.state_mut().style.hidden = false;
+                assert_eq!(demand(), wants_frames, "showing restores frame demand");
+                let mut pending = vec![root.clone()];
+                let content = loop {
+                    let node = pending.pop().expect("the animated view is mounted");
+                    if node.state().props.test_id.as_deref() == Some("animated") {
+                        break node;
+                    }
+                    pending.extend(node.child_views());
+                };
+                let parent = content
+                    .parent_view()
+                    .expect("the animated view has a parent");
+                content.unparent();
+                assert!(
+                    !demand(),
+                    "a detached consumer must not request animation frames"
+                );
+                content.insert_before(&parent, None);
+                assert_eq!(demand(), wants_frames, "reattaching restores frame demand");
+                (animating, wants_frames)
+            });
             view.update(cx, |view, _| view.stop());
             cx.update(|window, _| window.remove_window());
             cx.run_until_parked();
 
             ready.expect("the embedded engine did not start");
+            assert!(animating, "the root's native animation did not start");
+            assert!(
+                wants_frames,
+                "the root's native animation needs display frames: inline={inline}, own_first={own_first}"
+            );
             let expected = if inline { (96.0, 1) } else { (0.0, 2) };
             assert_eq!(
                 (height.map_or(0.0, |height| height.0), count),
@@ -348,9 +438,11 @@ fn windows(cx: &mut TestAppContext) {
     crate::surface::tests::committed_content_height_reaches_host_observers(cx);
     keys_reach_the_fields_of_a_surface_showing_a_native_component(cx);
     views_over_a_component_that_leaves_the_pointer_take_presses(cx);
+    an_embedded_surface_s_overlay_shows_past_its_edge_and_takes_presses(cx);
     a_captured_key_release_is_kept_from_the_window(cx);
     compositions_are_reported_and_hold_values_until_they_end(cx);
     menu_shortcuts_leave_a_focused_field_the_keys_it_uses(cx);
+    native_menu_items_leave_a_focused_field_their_shortcuts_but_not_clicks(cx);
     presses_carry_where_the_pointer_was(cx);
     a_click_that_focuses_a_field_selecting_on_focus_selects_its_text(cx);
     files_dropped_from_outside_reach_the_view_under_them(cx);
@@ -434,6 +526,36 @@ fn views_over_a_component_that_leaves_the_pointer_take_presses(cx: &mut TestAppC
         );
     }
     wait_for(&view, cx, "none screen");
+}
+
+/// An embedded surface's overlay shows past the surface's edge, in the
+/// window, and takes presses there; a press elsewhere in the window is
+/// outside it.
+fn an_embedded_surface_s_overlay_shows_past_its_edge_and_takes_presses(cx: &mut TestAppContext) {
+    use gpui::AppContext as _;
+    let code = nsh_bundler::compile_module("App.tsx", OVERLAY_PAST_THE_SURFACE, &[]).unwrap();
+    let (host, cx) = cx.add_window_view(|window, cx| PanelHost {
+        view: cx.new(|cx| AppView::new(inline_options(), window, cx)),
+    });
+    let view = host.read_with(cx, |host, _| host.view.clone());
+    view.update(cx, |view, _| view.load(App::Js(Bundle::source(code))));
+    cx.update(|window, cx| window.focus(&view.focus_handle(cx), cx));
+    wait_for(&view, cx, "none");
+    let (x, y) = view.read_with(cx, |view, _| view.surface().origin.get());
+    assert_eq!((x, y), (0.0, 100.0));
+    // The overlay is placed below its anchor in the window: from 20 to 140
+    // in the root view, past the surface's 80. A press at 110 is on it.
+    cx.simulate_click(
+        gpui::point(gpui::px(x + 30.0), gpui::px(y + 110.0)),
+        gpui::Modifiers::default(),
+    );
+    wait_for(&view, cx, "none overlay");
+    // Above the surface, on the host: outside the overlay.
+    cx.simulate_click(
+        gpui::point(gpui::px(x + 200.0), gpui::px(40.0)),
+        gpui::Modifiers::default(),
+    );
+    wait_for(&view, cx, "none overlay outside");
 }
 
 mod captured_keys {
@@ -1279,6 +1401,8 @@ mod press_point {
                 view()
                     .w(px(80.0))
                     .h(px(40.0))
+                    // Leaves the field reporting focused.
+                    .focusable(false)
                     .on(EventKind::Press, move |p: &EventPayload| {
                         let EventPayload::Press(e) = p else {
                             report.set("no position".into());
@@ -2131,6 +2255,91 @@ fn menu_shortcuts_leave_a_focused_field_the_keys_it_uses(cx: &mut TestAppContext
         gpui::Modifiers::default(),
     );
     wait_for(&view, cx, "bcd purge revert app-redo remove send");
+}
+
+const NATIVE_MENU_OVER_FIELD: &str = r#"
+import { mount, signal, View } from "nsh";
+import { Input } from "nsh/base";
+import { Menu } from "nsh/desktop";
+
+function App() {
+  const text = signal("find");
+  const chose = (name: string) => () => text.set(`${text()} ${name}`);
+  Menu.setApplicationMenu([
+    {
+      label: "Code",
+      submenu: [
+        { label: "Refactor", shortcut: "ctrl+t", when: "notEditing", onSelect: chose("refactor") },
+        { label: "Next", shortcut: "ctrl+g", onSelect: chose("next") },
+        { label: "Kill", shortcut: "shift+k", when: "auto", onSelect: chose("kill") },
+      ],
+    },
+  ]);
+  return (
+    <View style={{ flex: 1 }}>
+      <Input autoFocus value={text()} onChange={({ value }) => text.set(value)} style={{ height: 30 }} />
+    </View>
+  );
+}
+mount(App);
+"#;
+
+/// A key down from the window, as AppKit's `performKeyEquivalent:` reports
+/// it: true when the window kept it, so that AppKit offers it to no menu.
+fn key_kept(cx: &mut VisualTestContext, keystroke: &'static str) -> bool {
+    let event = gpui::PlatformInput::KeyDown(gpui::KeyDownEvent {
+        keystroke: gpui::Keystroke::parse(keystroke).unwrap(),
+        is_held: false,
+        prefer_character_input: false,
+    });
+    !cx.update(|window, cx| window.dispatch_event(event, cx))
+        .propagate
+}
+
+/// macOS's menu bar is native: AppKit gives its items the key equivalents
+/// the window leaves. An item whose `when` leaves its shortcut to a focused
+/// field has the window keep the key, or AppKit would choose the item; a
+/// click on it still chooses it, and an item with `when: "always"` takes
+/// its shortcut over the field.
+fn native_menu_items_leave_a_focused_field_their_shortcuts_but_not_clicks(cx: &mut TestAppContext) {
+    let code = nsh_bundler::compile_module("App.tsx", NATIVE_MENU_OVER_FIELD, &[]).unwrap();
+    let (view, cx) = cx.add_window_view(|window, cx| {
+        let view = AppView::new(inline_options(), window, cx);
+        let title = window.window_title();
+        crate::chrome::set_standalone(view.surface(), &title, window.window_handle());
+        crate::system::own_window(view.surface());
+        view
+    });
+    view.update(cx, |view, _| view.load(App::Js(Bundle::source(code))));
+    cx.update(|window, cx| window.focus(&view.focus_handle(cx), cx));
+    wait_for(&view, cx, "find");
+    // `when: "auto"` leaves the field Shift+K, which types: the window does
+    // not keep it from the field's input handler.
+    cx.simulate_keystrokes("end shift-k");
+    wait_for(&view, cx, "findK");
+    let mac = cfg!(target_os = "macos");
+    // The field uses no Ctrl+T: on macOS the window keeps it from the
+    // menu bar; elsewhere the menu bar is nsh's and the key goes on.
+    assert_eq!(
+        key_kept(cx, "ctrl-t"),
+        mac,
+        "Ctrl+T went on to the menu bar"
+    );
+    cx.run_until_parked();
+    assert_eq!(field_text(&view, cx).as_deref(), Some("findK"));
+    // `when: "always"`: the item takes its shortcut while editing.
+    assert!(key_kept(cx, "ctrl-g"), "Ctrl+G did not choose Next");
+    wait_for(&view, cx, "findK next");
+    #[cfg(target_os = "macos")]
+    {
+        // A click on the native item (its action, no key in flight) chooses
+        // it while the field has the focus.
+        let refactor = view.read_with(cx, |view, _| {
+            crate::chrome::native_menu_action(view.surface(), 0)
+        });
+        cx.update(|window, cx| window.dispatch_action(refactor, cx));
+        wait_for(&view, cx, "findK next refactor");
+    }
 }
 
 fn wait_until_blurred(view: &Entity<AppView>, cx: &mut VisualTestContext) {

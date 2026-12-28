@@ -34,7 +34,7 @@ final class ModalHost {
     private final KeyDispatch keys;
     private Dialog dialog;
     int animation; // 0 slide, 1 fade, 2 none
-    /** `closeOnEscape`: the back button (Android's Escape) closes it here, then tells JS. */
+    /** `closeOnEscape`: the back button or a keyboard's Escape closes it here, then tells JS. */
     boolean closeOnEscape = true;
     /** The content reaches under the status bar (else it starts below). */
     private boolean translucent;
@@ -206,6 +206,20 @@ final class ModalHost {
             public void onBackPressed() {
                 backPressed();
             }
+
+            /**
+             * A keyboard's Escape that neither a view nor a shortcut in this
+             * window took. Android's dialogs cancel on it only while they are
+             * cancelable, which this one is not: it goes back as Back does.
+             * A held key asks once, so its repeats leave a dialog under this
+             * one alone.
+             */
+            @Override
+            public boolean onKeyDown(int keyCode, KeyEvent event) {
+                if (keyCode != KeyEvent.KEYCODE_ESCAPE || !event.hasNoModifiers()) return super.onKeyDown(keyCode, event);
+                if (event.getRepeatCount() == 0) backPressed();
+                return true;
+            }
         };
         if (container.getParent() instanceof ViewGroup) ((ViewGroup) container.getParent()).removeView(container);
         dialog.setContentView(container);
@@ -216,14 +230,14 @@ final class ModalHost {
             window.setWindowAnimations(0);
             window.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE);
             window.addFlags(WindowManager.LayoutParams.FLAG_DRAWS_SYSTEM_BAR_BACKGROUNDS);
-            window.setStatusBarColor(0);
-            window.setNavigationBarColor(0);
+            SystemUi.matchSecure(mounter.host, window);
+            if (!WindowSetup.systemDrawsEdgeToEdge(Build.VERSION.SDK_INT, context.getApplicationInfo().targetSdkVersion)) {
+                LegacySystemBars.edgeToEdge(window);
+            }
             // With three-button navigation the system lays a translucent scrim
             // over a transparent navigation bar (API 29+): a grey band across
             // the bottom of the app's popup, which reaches under the bar.
             if (Build.VERSION.SDK_INT >= 29) window.setNavigationBarContrastEnforced(false);
-            if (Build.VERSION.SDK_INT >= 30) window.setDecorFitsSystemWindows(false);
-            else window.getDecorView().setSystemUiVisibility(View.SYSTEM_UI_FLAG_LAYOUT_STABLE | View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN | View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION);
         }
         // No background of NSH's own: the app's popup (and backdrop) has its look.
         container.setBackgroundColor(0);
@@ -379,11 +393,11 @@ final class ModalHost {
         statusBar(style, hidden, night);
     }
 
-    /** The dialog's bar icons as the activity's. */
-    @SuppressWarnings("deprecation")
+    /** The dialog's bar icons as the activity's, and its navigation bar hidden where the app's window hides it. */
     private void matchSystemBars(Window window) {
         android.app.Activity activity = SystemUi.activity(mounter.context);
         if (window == null || activity == null) return;
+        SystemUi.matchNavigationBar(mounter.host, window);
         if (Build.VERSION.SDK_INT >= 30) {
             android.view.WindowInsetsController from = activity.getWindow().getInsetsController();
             android.view.WindowInsetsController to = window.getInsetsController();
@@ -392,10 +406,9 @@ final class ModalHost {
                     | android.view.WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS;
             to.setSystemBarsAppearance(from.getSystemBarsAppearance() & mask, mask);
         } else {
-            int mask = View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR | View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR;
-            View decor = window.getDecorView();
-            int own = activity.getWindow().getDecorView().getSystemUiVisibility() & mask;
-            decor.setSystemUiVisibility(decor.getSystemUiVisibility() & ~mask | own);
+            int mask = LegacySystemBars.LIGHT_BARS;
+            int own = LegacySystemBars.lightBars(activity.getWindow().getDecorView(), mask);
+            LegacySystemBars.setLightBars(window.getDecorView(), own, mask);
         }
     }
 
@@ -425,7 +438,7 @@ final class ModalHost {
     }
 
     /**
-     * The back button, Android's Escape. Answered from `closeOnEscape`, not
+     * The back button, or a keyboard's Escape. Answered from `closeOnEscape`, not
      * by asking JS: close here (reported as `RequestClose` with reason
      * `cancel`, then `Dismiss` when gone), or only report it (`open`
      * decides).
@@ -661,7 +674,8 @@ final class ModalHost {
     /** Reports the window's size and insets: the content is laid out at them. */
     @SuppressLint("ViewConstructor")
     private final class Container extends ViewGroup {
-        private int[] reported = {0, 0, 0, 0, 0, 0};
+        private int[] reported;
+        private int reportedWidth, reportedHeight;
 
         private final TouchTracker touches;
 
@@ -675,6 +689,8 @@ final class ModalHost {
             setFocusableInTouchMode(true);
             setDescendantFocusability(FOCUS_BEFORE_DESCENDANTS);
             if (Build.VERSION.SDK_INT >= 26) setDefaultFocusHighlightEnabled(false);
+            // Holds the focus as `NshView` does, out of screen readers' tree for the same reason.
+            setImportantForAccessibility(IMPORTANT_FOR_ACCESSIBILITY_NO);
             touches = new TouchTracker(mounter, this);
             mounter.touchTrackers.add(touches);
             // The core places the root (`Box.place`) inside it.
@@ -704,21 +720,31 @@ final class ModalHost {
 
         @Override
         public boolean dispatchTouchEvent(android.view.MotionEvent e) {
+            if (mounter.contextClick(this, e)) return true;
             android.view.MotionEvent t = mounter.keyboardTap(e);
             boolean tracking = touches.onTouch(t);
-            boolean handled = super.dispatchTouchEvent(t) || tracking || mounter.holdsGlass();
+            boolean handled = super.dispatchTouchEvent(t) || tracking || mounter.followsGesture();
             if (t != e) t.recycle();
+            return handled;
+        }
+
+        /** As {@link NshView#dispatchGenericMotionEvent}. */
+        @Override
+        public boolean dispatchGenericMotionEvent(android.view.MotionEvent e) {
+            if (mounter.wheel(this, e)) return true;
+            boolean handled = super.dispatchGenericMotionEvent(e);
+            mounter.wheelDispatched(e, handled);
             return handled;
         }
 
         @Override
         public boolean dispatchKeyEvent(KeyEvent e) {
-            return keys.dispatchKeyEvent(e) || super.dispatchKeyEvent(e);
+            return keys.dispatchKeyEvent(e) || super.dispatchKeyEvent(e) || keys.scroll(e);
         }
 
         @Override
         public boolean dispatchKeyShortcutEvent(KeyEvent e) {
-            return keys.dispatchKeyShortcutEvent(e) || super.dispatchKeyShortcutEvent(e);
+            return keys.dispatchKeyShortcutEvent(e) || super.dispatchKeyShortcutEvent(e) || mounter.selectionShortcut(e);
         }
 
         @Override
@@ -785,17 +811,18 @@ final class ModalHost {
 
         @Override
         public WindowInsets onApplyWindowInsets(WindowInsets insets) {
-            int ime = keyboardHeight(insets);
+            int ime = mounter.keyboardHeight(this, insets);
             if (ime != keyboard) {
                 keyboard = ime;
                 int[] at = new int[2];
                 getLocationOnScreen(at);
                 mounter.keyboard(ime > 0 ? at[1] + getHeight() - ime : Integer.MAX_VALUE);
-                // A dialog is its own window, so the activity's keyboard-inset
-                // env never sees this keyboard: the app inside the dialog reads
-                // `env(keyboard-inset-height)` as zero and lays its fields out
-                // under the keys. Report it from the window that actually holds
-                // the focus, then let go of the report when the dialog closes.
+                // A dialog is its own window, so from Android 11 on the
+                // activity's keyboard-inset env never sees this keyboard: the
+                // app inside the dialog reads `env(keyboard-inset-height)` as
+                // zero and lays its fields out under the keys. Report it from
+                // the window that actually holds the focus, then let go of the
+                // report when the dialog closes.
                 mounter.host.keyboardFromModal(ime);
                 // Shrink / grow the modal's layout area above the IME (see report).
                 requestLayout();
@@ -804,58 +831,23 @@ final class ModalHost {
             return super.onApplyWindowInsets(insets);
         }
 
-        /**
-         * How far the software keyboard reaches into this dialog. Below
-         * Android 11 it shares the bottom system inset with the navigation
-         * bar (same split as {@link NshView}).
-         */
-        private int keyboardHeight(WindowInsets insets) {
-            if (insets == null) return 0;
-            if (Build.VERSION.SDK_INT >= 30) {
-                return insets.getInsets(WindowInsets.Type.ime()).bottom;
-            }
-            int bottom = insets.getSystemWindowInsetBottom();
-            int navigation = navigationBarHeight();
-            return bottom > navigation ? bottom : 0;
-        }
-
-        private int navigationBarHeight() {
-            int res = getResources().getIdentifier("navigation_bar_height", "dimen", "android");
-            return res == 0 ? 0 : getResources().getDimensionPixelSize(res);
-        }
-
         private void report() {
-            WindowInsets insets = getRootWindowInsets();
-            int top = 0, right = 0, bottom = 0, left = 0;
-            if (insets != null) {
-                if (Build.VERSION.SDK_INT >= 30) {
-                    android.graphics.Insets bars = insets.getInsets(WindowInsets.Type.systemBars() | WindowInsets.Type.displayCutout());
-                    top = bars.top;
-                    right = bars.right;
-                    bottom = bars.bottom;
-                    left = bars.left;
-                } else {
-                    top = insets.getSystemWindowInsetTop();
-                    right = insets.getSystemWindowInsetRight();
-                    bottom = insets.getSystemWindowInsetBottom();
-                    left = insets.getSystemWindowInsetLeft();
-                    // Below Android 11 the keyboard shares the bottom inset with
-                    // the navigation bar: keep only the bar as a safe area.
-                    int navigation = navigationBarHeight();
-                    if (bottom > navigation) bottom = navigation;
-                }
-            }
+            int width = getWidth();
+            if (width == 0) return;
+            int[] edges = SafeInsets.from(this, getRootWindowInsets());
             int below = statusBar();
-            top = Math.max(0, top - below);
+            edges[0] = SafeInsets.modalTop(edges[0], below);
             // The root keeps the window's whole height: the keyboard is the
             // app's to lay out around, through `env(keyboard-inset-height)`
             // (reported by `keyboardFromModal`). Shrinking here as well would
             // lift everything that already pads for the keyboard a second time.
-            int[] now = {getWidth(), Math.max(0, getHeight() - below), top, right, bottom, left};
-            if (now[0] == 0 || java.util.Arrays.equals(now, reported)) return;
-            reported = now;
+            int height = Math.max(0, getHeight() - below);
+            if (width == reportedWidth && height == reportedHeight && java.util.Arrays.equals(edges, reported)) return;
+            reported = edges;
+            reportedWidth = width;
+            reportedHeight = height;
             float d = mounter.density;
-            mounter.rootSize(id, now[0] / d, now[1] / d, top / d, right / d, bottom / d, left / d);
+            mounter.rootSize(id, width / d, height / d, edges[0] / d, edges[1] / d, edges[2] / d, edges[3] / d);
         }
     }
 }

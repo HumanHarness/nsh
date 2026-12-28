@@ -279,7 +279,8 @@ pub fn PlotAxis(props: PlotAxisProps, _cx: Scope<NoEvent>) -> impl IntoElement {
             return;
         }
         let AxisMap::Linear(linear) = map() else {
-            return shares.set(Vec::new());
+            untracked(|| shares.set(Vec::new()));
+            return;
         };
         let [a, b] = linear.range();
         let (top, span) = (a.min(b), (a - b).abs());
@@ -305,7 +306,7 @@ pub fn PlotAxis(props: PlotAxisProps, _cx: Scope<NoEvent>) -> impl IntoElement {
                     .any(|(a, b)| a.0 != b.0 || (a.1 - b.1).abs() > SHARE_EPSILON)
         };
         if shares.with_untracked(moved) {
-            shares.set(now);
+            untracked(|| shares.set(now));
         }
     });
     plot.add_inset(computed(move || {
@@ -555,24 +556,27 @@ fn label_texts(
         let values = ticks.values.clone();
         match format.get() {
             // A band's category, or d3's default text.
-            None => out.set(categories.with(|c| {
-                let category = |v: f64| {
-                    let c = c.as_ref()?;
-                    (v.fract() == 0.0 && v >= 0.0)
-                        .then(|| c.get(v as usize).cloned())
-                        .flatten()
-                };
-                paired(
-                    &values,
-                    values
-                        .iter()
-                        .map(|&v| category(v).unwrap_or_else(|| default_text(v, ticks.precision))),
-                )
-            })),
-            Some(TickFormat::Rust(f)) => out.set(paired(
-                &values,
-                values.iter().enumerate().map(|(i, &v)| f(v, i)),
-            )),
+            None => {
+                let labels = categories.with(|c| {
+                    let category = |v: f64| {
+                        let c = c.as_ref()?;
+                        (v.fract() == 0.0 && v >= 0.0)
+                            .then(|| c.get(v as usize).cloned())
+                            .flatten()
+                    };
+                    paired(
+                        &values,
+                        values.iter().map(|&v| {
+                            category(v).unwrap_or_else(|| default_text(v, ticks.precision))
+                        }),
+                    )
+                });
+                untracked(|| out.set(labels));
+            }
+            Some(TickFormat::Rust(f)) => {
+                let labels = paired(&values, values.iter().enumerate().map(|(i, &v)| f(v, i)));
+                untracked(|| out.set(labels));
+            }
             Some(TickFormat::Js(f)) => {
                 let answers: Vec<_> = values
                     .iter()
@@ -932,7 +936,9 @@ fn linear_ticks(lo: f64, hi: f64, count: f64) -> Vec<f64> {
         return vec![lo];
     }
     let (i1, i2, inc) = tick_spec(lo, hi, count);
-    if i2.is_nan() || i1.is_nan() || i2 < i1 {
+    // A domain at the edge of what a number holds has a step whose inverse
+    // is infinite, and so no ticks.
+    if !(i1.is_finite() && i2.is_finite() && inc.is_finite()) || i2 < i1 {
         return Vec::new();
     }
     (0..=(i2 - i1) as usize)
@@ -959,7 +965,7 @@ fn precision(lo: f64, hi: f64, count: f64) -> usize {
             .unwrap_or(6);
     }
     match tick_spec(lo, hi, count).2 {
-        inc if inc < 0.0 => (-inc).log10().ceil().max(0.0) as usize,
+        inc if inc < 0.0 && inc.is_finite() => (-inc).log10().ceil().max(0.0) as usize,
         _ => 0,
     }
 }
@@ -1009,6 +1015,22 @@ fn default_text(value: f64, precision: usize) -> SharedString {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A domain whose step is too small, or too large, for a number has no
+    /// ticks; the smallest ones with a step still have theirs.
+    #[test]
+    fn a_domain_at_the_edge_of_the_numbers_has_no_ticks() {
+        for (lo, hi) in [
+            (-3e-308, 3e-308),
+            (0.0, f64::from_bits(1)),
+            (0.0, 1e-310),
+            (-1.7e308, 1.7e308),
+        ] {
+            assert_eq!(linear_ticks(lo, hi, 10.0), Vec::<f64>::new(), "{lo} {hi}");
+            assert_eq!(precision(lo, hi, 10.0), 0, "{lo} {hi}");
+        }
+        assert_eq!(linear_ticks(0.0, 1e-300, 10.0).len(), 11);
+    }
 
     /// d3's `ticks(start, stop, count)` (`d3-array`'s tests): values of 1,
     /// 2 or 5 times a power of ten inside the domain, about `count` of

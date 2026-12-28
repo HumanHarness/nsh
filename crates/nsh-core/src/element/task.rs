@@ -73,6 +73,11 @@ pub(crate) enum Action {
         takes: bool,
     },
     Command(NodeId, Command),
+    /// The key that fired binding `binding` goes on to the bindings below it
+    /// ([`super::KeyBindingHandle::pass_on`]).
+    PassKey {
+        binding: u32,
+    },
     /// The keyboard focus back to node `to` as `from` closes, unless the
     /// commit it goes out with moves it anywhere out of `from`
     /// ([`super::ElementRef::focus_back`]). With `past`, to the stop after
@@ -168,6 +173,8 @@ pub(crate) enum Action {
     ),
     /// A notification's request ([`crate::notifications`]).
     Notification(NotificationAction),
+    /// A media session update ([`crate::media_session`]).
+    MediaSession(MediaSessionRequest),
     /// Reads whether the app launches at login (`None`) or turns it on
     /// (`Some(true)`) or off; whether it is on after it, or why it could
     /// not be read or changed, resolves the slot.
@@ -352,13 +359,34 @@ pub(crate) enum NotificationAction {
     NextPress(AnswerSlot<String>),
 }
 
+/// What the app asks of the system's media controls ([`Action::MediaSession`]).
+pub(crate) enum MediaSessionRequest {
+    /// Sets or clears track metadata.
+    SetMetadata(Option<crate::media_session::MediaMetadata>),
+    /// Sets the playback state.
+    SetPlaybackState(crate::media_session::MediaSessionPlaybackState),
+    /// Sets or clears a transport action handler.
+    SetAction {
+        action: crate::media_session::MediaSessionAction,
+        id: u64,
+        handler: Option<Rc<dyn Fn()>>,
+    },
+    /// Clears `action` only when its current registration id is `id`.
+    ClearActionIf {
+        action: crate::media_session::MediaSessionAction,
+        id: u64,
+    },
+}
+
 /// A request on local paths waiting for the platform's answer
 /// ([`Action::FileRequest`]).
 pub(crate) enum FileAnswer {
-    /// The paths picked in the open dialog, none when cancelled.
-    OpenDialog(AnswerSlot<Result<Option<Vec<std::path::PathBuf>>, String>>),
-    /// The path chosen in the save dialog, none when cancelled.
-    SaveDialog(AnswerSlot<Result<Option<std::path::PathBuf>, String>>),
+    /// One path picked in a dialog (`open_file`, `open_folder`, `save_file`),
+    /// `None` when cancelled.
+    SinglePath(AnswerSlot<Result<Option<std::path::PathBuf>, String>>),
+    /// Paths picked in a multi-select open dialog (`open_files`,
+    /// `open_folders`), empty when cancelled.
+    MultiplePaths(AnswerSlot<Result<Vec<std::path::PathBuf>, String>>),
     /// The path opened or showed in the file manager, or why not.
     Done(AnswerSlot<Result<(), String>>),
     /// Where the trashed item went, or why it was not.
@@ -370,13 +398,13 @@ impl FileAnswer {
     /// `error`.
     pub(crate) fn deliver(self, mut paths: Vec<std::path::PathBuf>, error: Option<String>) {
         match self {
-            FileAnswer::OpenDialog(slot) => slot.borrow_mut().deliver(match error {
-                Some(error) => Err(error),
-                None => Ok((!paths.is_empty()).then_some(paths)),
-            }),
-            FileAnswer::SaveDialog(slot) => slot.borrow_mut().deliver(match error {
+            FileAnswer::SinglePath(slot) => slot.borrow_mut().deliver(match error {
                 Some(error) => Err(error),
                 None => Ok((!paths.is_empty()).then(|| paths.swap_remove(0))),
+            }),
+            FileAnswer::MultiplePaths(slot) => slot.borrow_mut().deliver(match error {
+                Some(error) => Err(error),
+                None => Ok(paths),
             }),
             FileAnswer::Done(slot) => slot.borrow_mut().deliver(match error {
                 Some(error) => Err(error),

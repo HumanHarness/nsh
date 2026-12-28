@@ -6,7 +6,7 @@ order: 2
 
 # nsh
 
-`nsh` is the core module: the reactive API (signals, computed values, effects, context), `mount`, `token`, `setTheme`, the host elements `View`, `Text`, `Scroll` and `Overlay`, [selectable views](#selectable-views), [the safe area and the keyboard](#safe-area-and-keyboard), [animation](#animation), [the device and its environment](#device), [`PanResponder`](#panresponder), the [clipboard](#clipboard), the [photo picker](#picker), [sound](#sound), [storage](#storage), the [host channel](#host), [keyboard shortcuts](#keymap), [native components and modules](#nativecomponent-and-nativemodule), [GPU views](#gpuview), [accessibility](#accessibility), and the TypeScript types of elements, styles and events. The reactive graph itself runs natively in Rust; reading a signal is a call into the runtime that costs a few nanoseconds, and only your own closures run in the JavaScript interpreter.
+`nsh` is the core module: the reactive API (signals, computed values, effects, context), `mount`, `token`, `setTheme`, the host elements `View`, `Text`, `Scroll` and `Overlay`, [selectable views](#selectable-views), [the safe area and the keyboard](#safe-area-and-keyboard), [animation](#animation), [the device and its environment](#device), [`PanResponder`](#panresponder), the [clipboard](#clipboard), the [photo picker](#picker), [sound](#sound), the [media session](#mediasession), [storage](#storage), the [host channel](#host), [keyboard shortcuts](#keymap), [native components and modules](#nativecomponent-and-nativemodule), [GPU views](#gpuview), [accessibility](#accessibility), and the TypeScript types of elements, styles and events. The reactive graph itself runs natively in Rust; reading a signal is a call into the runtime that costs a few nanoseconds, and only your own closures run in the JavaScript interpreter.
 
 ```ts
 import { batch, cleanup, computed, context, effect, ErrorBoundary, linkedSignal, Loading, mount, Overlay, Scroll, signal, split, Text, token, untracked, View } from "nsh";
@@ -84,7 +84,7 @@ Use `computed` when a derivation is expensive or read in several places. For a c
 function computed<T>(fn: (info: ResourceInfo) => Promise<T>, options?: ResourceOptions<T>): Resource<T>;
 ```
 
-An `async` function makes a [resource](../docs/reactivity.md#resource) instead: what it reads before its first `await` is its source, a new run aborts the previous one (`info.signal`), and the result has `loading`, `error`, `state`, `refetch` and `mutate`. Only `async` functions are detected; a plain function returning a promise stays a memo. Rust: `async_computed(f) -> Resource<T, E>` ([Async computed](../docs/reactivity.md#async-computed)).
+An `async` function makes a [resource](../docs/reactivity.md#resource) instead: what it reads before its first `await` is its source, a new run aborts the previous one (`info.signal`), and the result has `loading`, `error`, `state`, `refetch` and `mutate`. Only `async` functions are detected; a plain function returning a promise stays a memo. When you give the value's type, give the info's too: `computed<User>(async (info: ResourceInfo) => …)`. Rust: `async_computed(f) -> Resource<T, E>` ([Async computed](../docs/reactivity.md#async-computed)).
 
 ## linkedSignal
 
@@ -1259,7 +1259,7 @@ effect(move || {
 const network: Accessor<NetworkState>;
 ```
 
-How the device reaches the network now: `online` (false only while the system knows there is no route), the `kind` of link the route takes (`"wifi"`, `"cellular"`, `"wired"`, `"other"`, `"none"` offline, `"unknown"` where the platform does not say, which counts as online), whether that link is `expensive` or `constrained` (Low Data Mode, Data Saver), and on iOS whether the user lets the app use cellular data (`cellularData`: `"unknown"` until the user decides, `"restricted"`, `"notRestricted"`). Reactive: an effect that reads it runs again when the route changes, where a request that failed offline tries again. iOS and macOS follow the system's path monitor, Android its default network, the web `navigator.onLine` and `navigator.connection`; Windows, Linux, GPUI and terminals report `"unknown"` ([The network](../docs/device-and-environment.md#the-network)). Rust: `network() -> Network` (`network().online()`, `.kind`, `.expensive`, `.constrained`, `.cellular_data`).
+How the device reaches the network now: `online` (false only while the system knows there is no route), the `kind` of link the route takes (`"wifi"`, `"cellular"`, `"wired"`, `"other"`, `"none"` offline, `"unknown"` where the platform does not say, which counts as online), whether that link is `expensive` or `constrained` (Low Data Mode, Data Saver), and on iOS whether the user lets the app use cellular data (`cellularData`: `"unknown"` until the user decides, `"restricted"`, `"notRestricted"`). Reactive: an effect that reads it runs again when the route changes, where a request that failed offline tries again. iOS and macOS follow the system's path monitor, Android its default network, Windows its active internet connection profile, the web `navigator.onLine` and `navigator.connection`; Linux, GPUI and terminals report `"unknown"` ([The network](../docs/device-and-environment.md#the-network)). Rust: `network() -> Network` (`network().online()`, `.kind`, `.expensive`, `.constrained`, `.cellular_data`).
 
 ```tsx tabs
 effect(() => {
@@ -1298,7 +1298,7 @@ const fpsEnabled: Accessor<boolean>;
 function setFpsEnabled(enabled: boolean): void;
 ```
 
-`setFpsEnabled(true)` turns on the performance monitor, `false` turns it off: on macOS a panel at the top right of the app ([macOS](../docs/macos.md#performance-monitor)), on iOS, Windows, Linux and GPUI one `nsh::perf` log line a second, on the terminal a status line ([Performance](../docs/performance.md#on-screen---fps)). `fpsEnabled()` is whether it measures, as the platform reports it (reactive), so a switch shows what the platform did; it is also on when the app was started with `--fps` or with the environment variable `NSH_FPS=1`. Where the platform has no monitor (Android, the web) `fpsEnabled()` stays `false`. Rust: `set_fps_enabled(true)`, `fps_enabled() -> bool`.
+`setFpsEnabled(true)` turns on the performance monitor, `false` turns it off: on macOS a panel at the top right of the app ([macOS](../docs/macos.md#performance-monitor)), on iOS, Android, Windows, Linux and GPUI one `nsh::fps` log line a second, on the terminal a status line ([Performance](../docs/performance.md#on-screen---fps)). `fpsEnabled()` is whether it measures, as the platform reports it (reactive), so a switch shows what the platform did; it is also on when the app was started with `--fps` or with the environment variable `NSH_FPS=1`. Where the platform has no monitor (the web) `fpsEnabled()` stays `false`. Rust: `set_fps_enabled(true)`, `fps_enabled() -> bool`.
 
 ```tsx
 <Switch checked={fpsEnabled()} onChange={({ checked }) => setFpsEnabled(checked)} />
@@ -1729,7 +1729,7 @@ For a pan the platform recognizes, `TouchClaim::on_pan(PanActivation::horizontal
 
 ## Clipboard
 
-The clipboard API reads and writes the system clipboard: text everywhere (`UIPasteboard` on iOS, `ClipboardManager` on Android, `NSPasteboard`, GDK and the Win32 clipboard on desktops, `navigator.clipboard` on the web), images on iOS, the desktops and the web, and the files copied in a file manager on the desktops and Mac Catalyst. Rust code calls the functions of `nsh_core::prelude` (`set_clipboard_text`, `clipboard_text`, ...); TSX imports `Clipboard` from `nsh`.
+The clipboard API reads and writes the system clipboard: text everywhere (`UIPasteboard` on iOS, `ClipboardManager` on Android, `NSPasteboard`, GDK and the Win32 clipboard on desktops, `navigator.clipboard` on the web), images on iOS, Android, the desktops and the web, and the files copied in a file manager on the desktops and Mac Catalyst (on Android, the files an app put on the clipboard). Rust code calls the functions of `nsh_core::prelude` (`set_clipboard_text`, `clipboard_text`, ...); TSX imports `Clipboard` from `nsh`.
 
 ```tsx tabs
 import { Clipboard } from "nsh";
@@ -1778,9 +1778,9 @@ interface ClipboardImage {
 
 The Rust reads return answers to await in a task (`spawn`, or an `async` module function); `ClipboardImage` is `nsh_core::element::ClipboardImage`, with `url` and `size` (a `Size<DevicePixels>`).
 
-Images go through the clipboard on iOS, the desktops and the web. On Android the clipboard carries text: `writeImage` and
-`readImage` reject with an `Error` whose `code` is `"ERR_FEATURE_UNAVAILABLE_ON_PLATFORM"`, and `hasImage` resolves
-`false`. In Rust, `set_clipboard_image` leaves the clipboard as it is there and `clipboard_image` answers `None`.
+Images go through the clipboard on iOS, Android, the desktops and the web. Android's clipboard holds an image as a
+`content:` URI: `writeImage` keeps the image in the app's cache and puts the app's URI of it on the clipboard, and
+`readImage` reads the first image the clip's URIs hold, as long as the app that put it there still serves it.
 
 The user can also copy from a [selectable text](../elements/text.md) themselves; the clipboard API is for copying from code, such as a Copy button.
 
@@ -1797,6 +1797,8 @@ It resolves to what became of the write: `"written"` when the system clipboard t
 platform does not say (iOS, Android, Linux, a GPUI host, a terminal). NSH never reads the clipboard back to find out.
 Show "Copied" only for `"written"`, and keep a way to copy by hand for `"failed"`. In Rust the answer is a
 `ClipboardWrite`; drop it when the result does not matter, the write happens either way.
+
+Android's clipboard takes a text of up to about 1 MB; a larger one leaves it as it was.
 
 ```tsx tabs
 import { signal, Text, View } from "nsh";
@@ -2010,7 +2012,7 @@ hasImage(): Promise<boolean>;
 ```
 
 Resolves with whether the clipboard holds an image, without reading it: no paste notice on iOS. Rust:
-`clipboard_has_image()`. On Android it resolves `false`.
+`clipboard_has_image()`.
 
 ### Clipboard.writeImage
 
@@ -2019,11 +2021,12 @@ writeImage(src: string): Promise<void>;
 ```
 
 Puts the image of `src`, a base64 `data:` URL or the `url` `readImage` gave, on the clipboard, replacing what it holds.
-Rust: `set_clipboard_image(src)`. On Windows it takes a PNG, the format browsers, Office and the Snipping Tool read. On
+Rust: `set_clipboard_image(src)`. On Windows the image goes on the clipboard as PNG and a bitmap (`CF_DIB`), which
+browsers, Office, the Snipping Tool and legacy Win32 apps read; non-PNG images are converted to PNG. On
 the web the image goes on the clipboard as a PNG, the image format browsers write; an image of another format also goes
 on as it is, as HTML (`<img>`, in a paste's `html`) and, in Chromium browsers, as the original `readImage` returns, so a
-GIF keeps its frames. On Android it rejects with
-`"ERR_FEATURE_UNAVAILABLE_ON_PLATFORM"`.
+GIF keeps its frames. On Android the image goes on the clipboard as a `content:` URI the app serves from its cache, and
+the next `writeImage` replaces it there: an image written earlier no longer pastes.
 
 ```tsx tabs
 await Clipboard.writeImage(image.url);
@@ -2041,7 +2044,8 @@ readFiles(): Promise<string[]>;
 
 Resolves with the `file:` URLs of the files and folders copied in a file manager (Finder, Explorer, Files), in their
 order, or `[]`: the same URLs a [file drop](../elements/view.md#desktop-file-drops) gives. Rust: `clipboard_files()`.
-Parse a URL to get its path.
+Parse a URL to get its path. On Android they are the files an app put on the clipboard as `content:` URIs (the image
+`writeImage` put there among them), copied into the app's cache.
 
 ```tsx tabs
 const files = await Clipboard.readFiles();
@@ -2090,7 +2094,6 @@ use nsh_core::prelude::*; // pick_images
 const Picker: {
   pickImages(options?: PickImagesOptions): Promise<PickedImage[]>;
   pickFiles(options?: PickFilesOptions): Promise<PickedFile[]>;
-  pickFolder(options?: PickFolderOptions): Promise<PickedFile[]>;
 };
 
 interface PickFilesOptions {
@@ -2100,15 +2103,9 @@ interface PickFilesOptions {
   maxSize?: number; // the largest file read, in bytes (512 MiB, also the most)
 }
 
-interface PickFolderOptions {
-  limit?: number; // at most this many of the folder's files (up to 100)
-  maxSize?: number; // the largest file read, in bytes (512 MiB, also the most)
-}
-
 interface PickedFile {
   file: File | null; // name, type, size in bytes and the bytes, as they are; null when not read
   name: string;
-  relativePath: string; // its path in the folder picked ("skills/review/SKILL.md"); "" for pickFiles
   type: string;
   size: number; // in bytes, read or not
   status: "read" | "tooLarge"; // "tooLarge": larger than maxSize, its bytes not read
@@ -2141,8 +2138,8 @@ interface PickedImage {
 | `filters` | `FilePickRequest::new(multiple, limit).filter(FileFilter::new("Documents", ["pdf"]))` |
 | `maxSize` | `.max_size(10 << 20)` |
 | `picked.status`, `.size` | `file.status` (`PickedStatus::TooLarge`), `file.len` |
-| `await Picker.pickFolder(options)` | `pick_files(FilePickRequest::folder(limit)).await` (`limit`: 0 for up to 100) |
-| `picked.relativePath` | `file.relative_path` |
+
+For desktop native open/save file and folder dialogs that return local paths (to use with `fs/promises`), see [`FileDialog`](./nsh-desktop.md#filedialog) in `nsh/desktop`.
 
 ### Picker.pickImages
 
@@ -2288,56 +2285,18 @@ read into memory, up to `maxSize` (512 MiB when not given, and never more): a la
 name, type and size only (`file` null, `status` `"tooLarge"`), so the app can tell the user. A filter is what the
 picker offers, not a promise: check what you get.
 
-### Picker.pickFolder
-
-```ts
-pickFolder(options?: PickFolderOptions): Promise<PickedFile[]>;
-```
-
-Shows the system's picker for a folder and resolves with the files in the folder the user picked and in its subfolders,
-or `[]` when the user cancels. Each comes as `pickFiles` gives it, with `relativePath`: its path from the folder's own
-name, its folders separated by `/` (`"skills/review/SKILL.md"` for a folder named `skills`), as a browser's
-`File.webkitRelativePath`. On the desktops a folder's files come in name order, then its subfolders' in name order; a
-browser gives them in its own order. At most `limit` files come (100 when not given, and never more): a folder holding more
-rejects with a `RangeError` instead of giving part of its files, so the app never mistakes a partial folder for the whole
-one (hidden files such as `.git/` count too). A file larger than `maxSize` comes unread, as with `pickFiles`. It rejects as `pickFiles` does (a `RangeError` for `limit: 0` or a
-negative `maxSize`, `ERR_ACCESS_DENIED` without the `picker` capability), and with
-`ERR_FEATURE_UNAVAILABLE_ON_PLATFORM` on iOS and Android. Rust: `pick_files(FilePickRequest::folder(limit))`, which
-answers no files on iOS and Android and at most `limit` files; to tell a larger folder, ask for one more than you keep.
-
-```tsx
-const picked = await Picker.pickFolder({ maxSize: 1024 * 1024 });
-for (const { file, relativePath } of picked) {
-  if (file && relativePath.endsWith("/SKILL.md")) {
-    await importSkill(relativePath, await file.text());
-  }
-}
-```
-
-| Platform | Picker |
-|---|---|
-| macOS | `NSOpenPanel` for folders, shown as for `pickFiles` |
-| Windows | `IFileOpenDialog` picking folders |
-| Linux | `GtkFileDialog` selecting a folder (the portal's where there is one) |
-| Web | `<input type=file webkitdirectory>`, as the browser offers it |
-| GPUI | GPUI's open dialog for directories |
-| iOS, Android | None: `pickFolder` rejects with `ERR_FEATURE_UNAVAILABLE_ON_PLATFORM` |
-
-None needs a permission. On the desktops, symbolic links to folders are not followed and links to files come as files.
-
 ### Embedding apps
 
 An app that embeds NSH and has a picker of its own (one with the app's own albums, say) answers the picks itself: in
 Rust, a `PickerBackend` (`nsh_core::picker`) given to the engine (`EngineConfig::picker`, or `AppView::set_picker` in
 GPUI and GPUI Kit apps) receives every pick's `PickRequest` and returns the files, and the system's picker is not
 shown. The files it returns are completed as the platform's are: cut to the request's limit, their sizes, types and
-extensions read from their bytes. `pick_files` answers `pickFiles` and `pickFolder` the same way (a request for a folder
-has `folder` set, and the files it returns carry their `relative_path`); a backend that does not implement it cancels
-those picks, and the system's picker is still not shown.
+extensions read from their bytes. `pick_files` answers `pickFiles` the same way; a backend that does not implement it cancels those picks, and the
+system's picker is still not shown.
 
 ### Tests
 
-`nsh test` answers picks in headless runs: `app.onPick(handler)` returns the files the user picks (`{ name, type, data }`),
+`nsh test` answers picks headless and on every `--target` without opening a system picker: `app.onPick(handler)` returns the files the user picks (`{ name, type, data }`),
 and without a handler a pick is cancelled. See [Testing](../docs/testing-and-trace.md).
 
 > [!NOTE]
@@ -2436,12 +2395,83 @@ only the running app: one left on screen after the app exits does nothing.
 On Windows, pressing a notification brings a focusable app window to the foreground, preferring an unminimized window and restoring a minimized one if none is open on screen.
 Hidden windows stay hidden, and the app still receives `press` when there is no window to activate.
 
+On Android, an embedding app's activity passes its intent in `onCreate` only when `savedInstanceState` is `null`: an
+activity made again has the intent of a press reported before, and the app would get it twice.
+
 ### Notifications.permission
 
 `permission()` answers without asking, `requestPermission()` shows the system's prompt the first time. Both resolve with
 `"default"` (not asked yet), `"granted"`, `"denied"` (only the system's settings change it; [`AppSettings.open`](./nsh-mobile.md#appsettings) of `nsh/mobile` takes the user there) or `"unavailable"`. On Apple
 platforms `requestPermission()` resolves with the permission the system's settings hold once it has asked: `"denied"` for
 an app the user turned notifications off for.
+
+## MediaSession
+
+`MediaSession` publishes what the app plays and connects transport actions from the lock screen, Control Center, the
+notification shade and hardware or Bluetooth headset media keys, with the shape of the W3C's `navigator.mediaSession`:
+
+```tsx
+import { AudioPlayer, MediaSession } from "nsh";
+
+const player = new AudioPlayer("https://cdn.example.com/episode-12.mp3");
+
+MediaSession.metadata = {
+  title: "Episode 12: Layout Engines",
+  artist: "Native Shell",
+  album: "Field Notes",
+};
+MediaSession.playbackState = "playing";
+
+MediaSession.setActionHandler("play", () => {
+  void player.play();
+  MediaSession.playbackState = "playing";
+});
+MediaSession.setActionHandler("pause", () => {
+  player.pause();
+  MediaSession.playbackState = "paused";
+});
+MediaSession.setActionHandler("stop", () => {
+  player.pause();
+  void player.seek(0);
+  MediaSession.playbackState = "none";
+  MediaSession.metadata = null;
+});
+```
+
+Rust code calls `media_metadata`, `set_media_metadata`, `media_playback_state`, `set_media_playback_state`,
+`set_media_action_handler` and `clear_media_action_handler` of `nsh_core::prelude` (types `MediaMetadata`,
+`MediaSessionPlaybackState` and `MediaSessionAction`).
+
+An app that declares `"capabilities"` in `nsh.json` grants `"mediaSession": true`
+([Sandbox and capabilities](../docs/sandbox-and-capabilities.md#mediasession)). Embedded views (`AppView`, `NshAppView`,
+`NshView`, embedded `createPlayer`) leave their host app's media session alone; standalone apps and top-level web pages
+publish to the system. On the web, `MediaSession`'s binding and encoder are split out of the main Wasm module when the
+app does not import it.
+
+| Platform | Integration |
+| --- | --- |
+| macOS, iOS | `MPNowPlayingInfoCenter` and `MPRemoteCommandCenter` (`MediaPlayer.framework`, loaded on first use); on iOS, promotes an ambient `AVAudioSession` to `.playback` while active |
+| Android | `android.media.session.MediaSession` and a silent `Notification.MediaStyle` notification (no foreground service) |
+| Windows | `SystemMediaTransportControls` (`ISystemMediaTransportControlsInterop`) attached to the app's top-level window |
+| Linux | MPRIS v2.2 (`org.mpris.MediaPlayer2` and `org.mpris.MediaPlayer2.Player`) on the session D-Bus |
+| Web | `navigator.mediaSession` |
+| Terminal, GPUI | Clean no-op (`metadata` and `playbackState` still read back in-process) |
+
+### MediaSession.metadata
+
+`MediaSession.metadata` holds `{ title: string; artist?: string; album?: string }` or `null`. Assigning `null` clears
+the published track metadata.
+
+### MediaSession.playbackState
+
+`MediaSession.playbackState` is `"playing"`, `"paused"` or `"none"` (`"none"` at start). Set it alongside your audio or
+video player so system transport controls show the matching play or pause button and route toggle keys accurately.
+
+### MediaSession.setActionHandler
+
+`MediaSession.setActionHandler(action, handler)` registers or clears (`null`) the callback for `"play"`, `"pause"` or
+`"stop"`. Registering another handler for the same action replaces the previous one. Clearing every handler alongside
+`metadata = null` and `playbackState = "none"` releases the platform media session.
 
 ## UrlScheme
 
@@ -2562,6 +2592,8 @@ An app that embeds NSH owns its schemes and hands a URL to its view: `AppView.op
 (Swift), `NshView.openUrl` or `NshView.handleUrlSchemeIntent` (Android). A Universal Link reaches the embedding app's
 `scene(_:continue:)` as an activity: hand its `webpageURL` to `NshAppView.openURL` too, which checks it against the
 links the app claims.
+On Android, the activity hands over its intent in `onNewIntent`, and in `onCreate` only when `savedInstanceState` is
+`null`: an activity made again has the intent of a link opened before.
 
 ### UrlScheme.url
 
@@ -2588,6 +2620,8 @@ A URL that is not a string, longer than 16 KiB or with whitespace is a `TypeErro
 the whole page, is one that is not a URL of the page's origin. The app keeps one address, which Rust reads too, and `url()` reads it as it is: a link,
 Rust's `set_app_url` and `setUrl` show at once. On the platforms
 above, the link that launched the app is there before its code runs, so the first `url()` reads it, and it also comes as the first `open`
+(on macOS the app's code starts while the system is still launching it, so that link can come after the first `url()`:
+the first `open` always brings it)
 (on the web the page's address is there from the start). Every page pushed
 on a shown stack keeps its own history entry on the web, so the browser's back goes back in the app: the stack's pages
 go back and the address becomes the entry's, with no `open`, as for any page the app pops (a page the app keeps, with
@@ -2691,6 +2725,9 @@ audio and following the silent switch), Windows with XAudio2 and Media Foundatio
 audio element (sound starts after the user's first gesture on the page). Check `Sound.available()` where the platform may have no sound; there `load`
 and `play()` fail with `"unavailable"`. Rust code calls `load_sound` and `audio_player` of `nsh_core::prelude`; TSX
 imports `Sound` and `AudioPlayer` from `nsh`.
+
+On Android a player pauses when the headphones are unplugged or a Bluetooth headset disconnects: its `state` becomes
+`"paused"`, and `play()` goes on.
 
 ```tsx tabs
 import { AudioPlayer, Sound } from "nsh";
@@ -3268,7 +3305,7 @@ interface KeyBindingOptions {
 | `keymap.bind({ … })` | one `on_key` per keystroke |
 | `keymap.label(keystroke)` | `key_label(keystroke)` |
 
-A binding made inside a `<Window>` is window-scoped: it fires only while that window has the focus. A binding made in the app root is app-wide; `scope: "app"` makes that explicit, and `scope: "window"` in the app root is an error (there is no window to scope to). A Rust binding lives as long as the component (the owner) that made it; the handler gets the keystroke as written.
+A binding made inside a `<Window>` is window-scoped: it fires only while that window has the focus. A binding made in the app root is app-wide; `scope: "app"` makes that explicit, and `scope: "window"` in the app root is an error (there is no window to scope to). On the desktops a `forFocus` binding fires in the window of the view with the focus, wherever it is made, unless it says `scope: "app"`: a window keeps its focus while another one has the keyboard. A Rust binding lives as long as the component (the owner) that made it; the handler gets the keystroke as written.
 
 Shortcuts work on macOS, Windows, Linux and in browsers (the browser's own keys, such as Ctrl+T or Cmd+W, never reach the page), and on iOS and Android with a hardware keyboard: an iPad's, a Mac's running an iPad app, a tablet's or a Chromebook's, the simulator's and the emulator's. The same code runs everywhere; without a keyboard, no key fires the bindings.
 
@@ -3738,7 +3775,11 @@ type GpuViewProps<P, E> = ViewProps & P & NativeEventHandlers<E>;
 
 `name` is a renderer your app's Rust crate registers; `spec` lists its props and events as [`nativeComponent`](#nativecomponent)'s does. Each prop is sent to the renderer when it changes, and a prop bound to an animated value moves it on every frame without JS. Children are drawn over the renderer's frame.
 
+In `prepare`, a renderer can borrow the original wgpu adapter and instance with `cx.adapter()` and `cx.instance()`. Use them with `cx.device()` and `cx.queue()` to initialize an external renderer on the same GPU device. Both return `None` if the runtime supplies only a device and queue.
+
 The renderer implements `GpuRenderer` from the `nsh-gpu` crate, which re-exports `wgpu`. It builds its pipelines once in `prepare`, takes its props in `set_prop`, and encodes a frame into `frame.target()` in `render`. A frame is rendered when a prop, the view's size or its scale changed, and on every display frame while `animating()` returns `true`. `frame.emit(name, data)` sends an event: `pick` reaches `onPick`.
+
+On native platforms, a panic in a renderer is logged and stops that renderer alone: its view usually keeps the last frame until it is mounted again, and the other GPU views keep drawing.
 
 ```tsx tabs
 import { gpuView } from "nsh";
@@ -3798,7 +3839,7 @@ fn scenes(registry: &mut Registry) {
 
 Rust UI places one with `gpu_view().renderer(Spinner::default)` (or `.renderer_named("app/spinner")`), sets props with `.prop(name, value)`, binds them with `.bind_animated_prop(name, &value)` and hears events with `.on_native_event(…)`.
 
-The frame is `frame.width()` × `frame.height()` pixels of `frame.format()`, 8-bit RGBA or BGRA: clear it first, and write sRGB-encoded colors with premultiplied alpha, as CSS colors. The device is shared by the views of a window: a high-performance GPU, with all of its features and limits. Where no GPU is available, or nothing is registered under `name`, the view draws only its own style and children. GPU views draw on Windows, Linux, macOS, iOS and Android today; the other platforms show their style and children while their support lands.
+The frame is `frame.width()` × `frame.height()` pixels of `frame.format()`, 8-bit RGBA or BGRA: clear it first, and write sRGB-encoded colors with premultiplied alpha, as CSS colors. The device is shared by the views of a window: a high-performance GPU, with all of its features and limits. A window left without GPU views gives the device's memory back after a while, and the next view gets a new device in `prepare`: create GPU resources there rather than keeping them from an earlier renderer. Where no GPU is available, or nothing is registered under `name`, the view draws only its own style and children. GPU views draw on Windows, Linux, macOS, iOS and Android today; the other platforms show their style and children while their support lands.
 
 ## Accessibility
 

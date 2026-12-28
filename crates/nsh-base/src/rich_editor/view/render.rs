@@ -27,7 +27,7 @@ use serde_json::Value;
 
 use super::{
     controller::{BlockItem, Rv},
-    geometry::{COMPOSITION_SIDE, DOC, InlineMap, Run, slot_id},
+    geometry::{BlockRoom, COMPOSITION_SIDE, DOC, Geometry, InlineMap, Run, UpperSpacer, slot_id},
     node_view::{MarkView, NodeView, NodeViewCx},
     parts::{self, Part, RichEditorStyles},
     table,
@@ -64,6 +64,44 @@ pub(crate) fn part<E: Element>(el: E, rv: &Rv, part: Part) -> E {
         })
 }
 
+/// `el`, the box the document's blocks stand in, with the gap the app gave
+/// the content part: that part's box holds this one, not the blocks.
+fn block_gap<E: Element>(el: E, rv: &Rv) -> E {
+    let props = rv.props;
+    el.app_class(move || {
+        props.classes.with(|c| {
+            let gaps: Vec<&str> = c
+                .part(Part::Content)?
+                .split_whitespace()
+                .filter(|class| is_gap_class(class))
+                .collect();
+            (!gaps.is_empty()).then(|| SharedString::from(gaps.join(" ")))
+        })
+    })
+    .inline_style(move || {
+        props.styles.with(|s| {
+            Style::from_decls(
+                s.part(Part::Content)
+                    .into_iter()
+                    .flat_map(|style| style.decls())
+                    .filter(|decl| {
+                        matches!(decl, StyleDecl::Set(StyleKey::Gap | StyleKey::RowGap, _))
+                    })
+                    .cloned(),
+            )
+        })
+    })
+}
+
+/// Whether `class` sets the gap between rows, under any variants (`md:gap-4`).
+fn is_gap_class(class: &str) -> bool {
+    let utility = class.rsplit(':').next().unwrap_or(class);
+    let utility = utility.trim_start_matches('!');
+    utility
+        .strip_prefix("gap-")
+        .is_some_and(|value| !value.starts_with("x-"))
+}
+
 /// `el` with the classes and styles of each part of `list`, in order.
 pub(crate) fn parts<E: Element>(el: E, rv: &Rv, list: &'static [Part]) -> E {
     let props = rv.props;
@@ -92,6 +130,23 @@ fn rect(b: Bounds<Points>) -> View {
         .w(Length::from(b.size.width))
         .h(Length::from(b.size.height))
         .pointer_events(PointerEvents::None)
+}
+
+/// `b` as the absolute placement of a box in the content.
+fn bounds_style(b: Bounds<Points>) -> Style {
+    let at = |key: StyleKey, value: Points| {
+        let value = key.number_value(value.0);
+        (key, value.unwrap_or(PropertyValue::Default))
+    };
+    Style::from_decls(
+        [
+            at(StyleKey::Left, b.origin.x),
+            at(StyleKey::Top, b.origin.y),
+            at(StyleKey::Width, b.size.width),
+            at(StyleKey::Height, b.size.height),
+        ]
+        .map(|(key, value)| StyleDecl::Set(key, value)),
+    )
 }
 
 /// The editor.
@@ -367,6 +422,7 @@ fn content(rv: Rv) -> impl IntoElement {
     .on_responder_terminate(
         move |_: &ResponderEvent| match desktop || end_mouse.replace(false) {
             true => {
+                end.held_press.forget();
                 end.cancel_table_press();
                 end.release()
             }
@@ -378,7 +434,7 @@ fn content(rv: Rv) -> impl IntoElement {
     // to shrink an overestimated height and discover offscreen blocks
     // without progressively enlarging the editor.
     .child(
-        view()
+        block_gap(view(), &rv)
             .flex_shrink_0()
             .on_layout({
                 let extent = rv.clone();
@@ -397,6 +453,7 @@ fn content(rv: Rv) -> impl IntoElement {
     .child(table::drop_line(rv.clone()))
     .child(gap_cursor(rv.clone()))
     .child(drop_cursor(rv.clone()))
+    .child(reveal_target(rv.clone()))
     .child(caret(rv.clone()))
     .child(content_layer(rv.clone()))
     .child(bubble_menu(rv))
@@ -432,20 +489,7 @@ fn bubble_menu(rv: Rv) -> impl IntoElement {
                 rv.sel_rev.get();
                 rv.layout_rev.get();
                 rv.doc_rev.get();
-                let b = rv.selection_box().unwrap_or_default();
-                let at = |key: StyleKey, value: Points| {
-                    let value = key.number_value(value.0);
-                    (key, value.unwrap_or(PropertyValue::Default))
-                };
-                Style::from_decls(
-                    [
-                        at(StyleKey::Left, b.origin.x),
-                        at(StyleKey::Top, b.origin.y),
-                        at(StyleKey::Width, b.size.width),
-                        at(StyleKey::Height, b.size.height),
-                    ]
-                    .map(|(key, value)| StyleDecl::Set(key, value)),
-                )
+                bounds_style(rv.selection_box().unwrap_or_default())
             };
             let box_ = view()
                 .element_ref(&anchor)
@@ -632,53 +676,68 @@ struct Window {
     below: f32,
 }
 
-/// Top-level block heights plus the estimated gap between blocks. Blocks
-/// without frames use the average height of measured blocks.
-fn block_pitches(
-    geo: &super::geometry::Geometry,
-    items: &[BlockItem],
-    mounted: (usize, usize),
-) -> (Vec<f32>, f32) {
-    // Each block's frame, looked up once.
-    let frames: Vec<Option<&Bounds<Points>>> = items
+/// The room each top-level block takes, by the last layout's frames: the
+/// average of the others for a block never laid out.
+fn block_rooms(rv: &Rv, geo: &Geometry, items: &[BlockItem]) -> Vec<BlockRoom> {
+    let (start, end) = rv.mounted_window.get();
+    let mounted = items.get(start..end.min(items.len())).unwrap_or_default();
+    geo.measure_blocks(
+        mounted,
+        start == 0,
+        WINDOW_STEP,
+        nsh_core::element::pixel_ratio(),
+    );
+    // Each block's room, looked up once.
+    let rooms = geo.block_rooms.borrow();
+    let known: Vec<Option<BlockRoom>> = items
         .iter()
-        .map(|item| {
-            geo.frames
-                .get(&item.id)
-                .filter(|(parent, _)| *parent == Some(DOC))
-                .map(|(_, b)| b)
-        })
+        .map(|item| rooms.get(&item.id).copied())
         .collect();
-    // Sample gaps only between mounted neighbours. Cached frames still give
-    // heights, but their origins come from different spacer heights.
-    let pairs = mounted.0..mounted.1.saturating_sub(1);
-    let (mut sum, mut count, mut gaps, mut gap_count) = (0.0f32, 0usize, 0.0f32, 0usize);
-    for (i, frame) in frames.iter().enumerate() {
-        if let Some(b) = frame {
-            sum += b.size.height.0;
-            count += 1;
-            if pairs.contains(&i)
-                && let Some(next) = frames.get(i + 1).copied().flatten()
-            {
-                let gap = next.origin.y.0 - (b.origin.y.0 + b.size.height.0);
-                if (0.0..200.0).contains(&gap) {
-                    gaps += gap;
-                    gap_count += 1;
-                }
-            }
-        }
+    let (mut height, mut pitch, mut count) = (0.0f32, 0.0f32, 0usize);
+    for room in known.iter().flatten() {
+        height += room.height;
+        pitch += room.pitch;
+        count += 1;
     }
-    let average = if count > 0 { sum / count as f32 } else { 24.0 };
-    let gap = if gap_count > 0 {
-        gaps / gap_count as f32
-    } else {
-        0.0
+    let average = match count {
+        0 => BlockRoom::guess(24.0, 24.0),
+        n => BlockRoom::guess(height / n as f32, pitch / n as f32),
     };
-    let pitches = frames
-        .iter()
-        .map(|frame| frame.map_or(average, |b| b.size.height.0) + gap)
-        .collect();
-    (pitches, gap)
+    known
+        .into_iter()
+        .map(|room| room.unwrap_or(average))
+        .collect()
+}
+
+/// The height of the spacer above block `start`, which puts it where it is
+/// in the whole document: `top` below the document's top. The space above
+/// the block is not the spacer's to hold, it stands there already.
+fn upper_spacer(items: &[BlockItem], rooms: &[BlockRoom], start: usize, top: f32) -> f32 {
+    if start == 0 {
+        return 0.0;
+    }
+    let lead = rooms[start].lead.unwrap_or_else(|| {
+        // Never the first one mounted: as another block of its kind, whose
+        // styles are the same, and at most the space there is. The next
+        // layout tells.
+        let node = &items[start].node;
+        let alike = |same_attrs: bool| {
+            items.iter().zip(rooms).find_map(|(item, room)| {
+                room.lead.filter(|_| {
+                    item.node.ty().name() == node.ty().name()
+                        && (!same_attrs || item.node.attrs() == node.attrs())
+                })
+            })
+        };
+        let alike = alike(true).or_else(|| alike(false));
+        let before = rooms[start - 1];
+        match (alike, before.space_below()) {
+            (Some(lead), Some(space)) => lead.min(space),
+            (Some(lead), None) => lead,
+            (None, space) => space.unwrap_or(before.pitch - before.height),
+        }
+    });
+    (top - lead).max(0.0)
 }
 
 fn block_index_at(
@@ -712,11 +771,12 @@ fn doc_window(rv: &Rv, items: &[BlockItem]) -> Window {
             below: 0.0,
         };
     }
-    let (pitches, inset) = {
+    let (rooms, pitches, inset, top_lead) = {
         let geo = rv.geo.borrow();
-        let (pitches, _) = block_pitches(&geo, items, rv.mounted_window.get());
+        let rooms = block_rooms(rv, &geo, items);
+        let pitches: Vec<f32> = rooms.iter().map(|room| room.pitch).collect();
         let inset = geo.insets.get(&DOC).copied().unwrap_or_default();
-        (pitches, inset)
+        (rooms, pitches, inset, geo.top_lead.get())
     };
     let size = rv.viewport.get();
     let resizing = rv.window_resizing(size);
@@ -728,7 +788,7 @@ fn doc_window(rv: &Rv, items: &[BlockItem]) -> Window {
     let scroll_y = (rv.scroll_y.get() - inset.y).0;
     let top = scroll_y - viewport * OVERSCAN;
     let bottom = scroll_y + viewport * (1.0 + OVERSCAN);
-    let (mut y, mut start, mut end) = (0.0f32, n, n);
+    let (mut y, mut start, mut end) = (top_lead, n, n);
     for (i, &h) in pitches.iter().enumerate() {
         if start == n && y + h >= top {
             start = i;
@@ -750,7 +810,7 @@ fn doc_window(rv: &Rv, items: &[BlockItem]) -> Window {
         let (was_start, was_end) = rv.mounted_window.get();
         let (kept_start, kept_end) = (start.max(was_start), end.min(was_end));
         if kept_start < kept_end {
-            let kept_top: f32 = pitches[..kept_start].iter().sum();
+            let kept_top = top_lead + pitches[..kept_start].iter().sum::<f32>();
             let kept_bottom: f32 = kept_top + pitches[kept_start..kept_end].iter().sum::<f32>();
             if (kept_start == 0 || kept_top <= scroll_y)
                 && (kept_end == n || kept_bottom >= scroll_y + viewport)
@@ -776,7 +836,14 @@ fn doc_window(rv: &Rv, items: &[BlockItem]) -> Window {
     }
     let end = end.min(n);
     rv.mounted_window.set((start, end));
-    let above = pitches[..start].iter().sum();
+    let top = top_lead + pitches[..start].iter().sum::<f32>();
+    let above = upper_spacer(items, &rooms, start, top);
+    let geo = rv.geo.borrow();
+    geo.upper_spacer.set(UpperSpacer {
+        first: items[start].id,
+        asked: above,
+        ..geo.upper_spacer.get()
+    });
     let below = pitches[end..].iter().sum();
     Window {
         start,
@@ -784,6 +851,12 @@ fn doc_window(rv: &Rv, items: &[BlockItem]) -> Window {
         above,
         below,
     }
+}
+
+/// Index of the top-level block containing `pos`.
+pub(super) fn block_index(rv: &Rv, pos: usize, affinity: Affinity) -> Option<usize> {
+    let tree = rv.tree.borrow();
+    block_index_at(&tree, tree.children.get(&DOC)?, pos, affinity)
 }
 
 /// Index of the top-level block containing `pos` when it is outside the window.
@@ -805,14 +878,14 @@ pub(super) fn estimate_block_rect(rv: &Rv, index: usize) -> Bounds<Points> {
     let tree = rv.tree.borrow();
     let items = &tree.children[&DOC];
     let geo = rv.geo.borrow();
-    let (pitches, gap) = block_pitches(&geo, items, rv.mounted_window.get());
+    let rooms = block_rooms(rv, &geo, items);
     let inset = geo.insets.get(&DOC).copied().unwrap_or_default();
-    let y: f32 = pitches[..index].iter().sum();
+    let y = geo.top_lead.get() + rooms[..index].iter().map(|room| room.pitch).sum::<f32>();
     Bounds::new(
         Point::new(inset.x, inset.y + px(y)),
         Size::new(
             rv.document_size.get_untracked().width,
-            px(pitches[index] - gap),
+            px(rooms[index].height),
         ),
     )
 }
@@ -848,15 +921,27 @@ fn doc_blocks(rv: Rv) -> Vec<AnyElement> {
     });
     // A spacer is there only while it stands for blocks, so a short
     // document's box has its blocks alone, as before.
+    let spacer_rv = rv.clone();
     let spacer = move |above: bool| {
         let height = move || {
             let w = window.get();
             if above { w.above } else { w.below }
         };
         let shown = computed(move || height() > 0.0);
+        let rv = spacer_rv.clone();
         dynamic(move || {
+            let rv = rv.clone();
             shown.get().then(|| {
                 view()
+                    .on_layout(move |b: &Bounds<Points>| {
+                        if above {
+                            let geo = rv.geo.borrow();
+                            geo.upper_spacer.set(UpperSpacer {
+                                laid_out: b.size.height.0,
+                                ..geo.upper_spacer.get()
+                            });
+                        }
+                    })
                     // Keep the spacer in layout without treating it as a reading anchor.
                     .invisible()
                     .flex_shrink_0()
@@ -1121,7 +1206,7 @@ fn dom_tag(node: &Node) -> Option<&str> {
 /// How the view renders a node without a node view: its spec's
 /// `extra.render` (`"image"`: an `Image` of its `src`; `"task"`: a task
 /// item with a checkbox of its `checked`).
-fn render_kind(node: &Node) -> Option<&str> {
+pub(super) fn render_kind(node: &Node) -> Option<&str> {
     node.ty().spec().extra.get("render")?.as_str()
 }
 
@@ -2335,7 +2420,10 @@ fn span(rv: &Rv, row: ReadSignal<SpanRow>, id: u64) -> AnyElement {
                 // caret, select and open the link (`handleClickLink`). An
                 // app's `MarkView` of a mark here renders the piece itself,
                 // above, and owns its hint.
-                let hint = (!crate::terminal::is_terminal())
+                // `link({ hint: false })` leaves the hint to the app.
+                let hinted = crate::rich_editor::extensions::link::link_options(&rv.st.borrow())
+                    .is_none_or(|o| o.hint);
+                let hint = (hinted && !crate::terminal::is_terminal())
                     .then(|| link_destination(&marks))
                     .flatten()
                     .map(|(href, title)| {
@@ -2455,7 +2543,7 @@ fn leaf(
                     }
                     None => false,
                 };
-                selected.set(is_sel);
+                untracked(|| selected.set(is_sel));
             });
         }
         // What its position follows: the document (its block moving) and
@@ -2467,7 +2555,7 @@ fn leaf(
             effect(move || {
                 rv.doc_rev.get();
                 offset.get();
-                moved.update(|m| *m += 1);
+                untracked(|| moved.update(|m| *m += 1));
             });
         }
         cleanup(move || live.set(false));
@@ -2557,14 +2645,15 @@ fn node_view_block(
                 if !untracked(|| view.update(&it.node, &list)) {
                     generation.update(|g| *g += 1);
                 }
-                node.set(it.node.clone());
+                untracked(|| node.set(it.node.clone()));
             }
-            decorations.set(list);
+            untracked(|| decorations.set(list));
         });
     }
     {
         effect(move || {
-            selected.set(active.get().0);
+            let on = active.get().0;
+            untracked(|| selected.set(on));
         });
     }
     {
@@ -2760,6 +2849,19 @@ fn drop_cursor(rv: Rv) -> impl IntoElement {
     })
 }
 
+/// The selection reveal's box in the content, invisible: the core reveals it
+/// in the editor's scroll view and the scroll views around the editor, so
+/// the caret stays in view inside a scroll view around an auto-height editor
+/// (`Rv::scroll_into_view`, which places it).
+fn reveal_target(rv: Rv) -> impl IntoElement {
+    let (anchor, rect) = (rv.reveal_target, rv.reveal_rect);
+    view()
+        .element_ref(&anchor)
+        .absolute()
+        .pointer_events(PointerEvents::None)
+        .inline_style(move || bounds_style(rect.get()))
+}
+
 /// The caret, blinking while the editor has the focus.
 fn caret(rv: Rv) -> impl IntoElement {
     let (blink, focused) = (rv.blink, rv.focused);
@@ -2848,28 +2950,28 @@ fn sink(rv: Rv) -> impl IntoElement {
             rv.layout_rev.get();
             let anchor = sink_anchor(&rv);
             let size = rv.viewport.get();
-            let y = anchor.y - rv.scroll_y.get();
-            Point::new(
-                anchor.x.min(size.width - px(1.0)).max(px(0.0)),
-                y.min(size.height - px(1.0)).max(px(0.0)),
-            )
+            let position = Point::new(anchor.x, anchor.y - rv.scroll_y.get());
+            let at = Point::new(
+                position.x.min(size.width - px(1.0)).max(px(0.0)),
+                position.y.min(size.height - px(1.0)).max(px(0.0)),
+            );
+            (at, anchor + (at - position))
         })
     };
-    // Relative to the sink, which moves with the caret and the scroll: a
-    // scroll moves both alike, so it changes neither the rects nor the
-    // value (the platform places them by the sink's frame).
+    // The sink's origin in the content box changes on scroll only when
+    // clamped. While it follows the caret, reuse the selection rects.
+    let sink_origin = computed(move || at.get().1);
     let text_selection_rects = {
         let rv = rv.clone();
         computed(move || {
             rv.sel_rev.get();
             rv.layout_rev.get();
-            let origin = sink_anchor(&rv);
+            let origin = sink_origin.get();
             let rects: Vec<Bounds<Points>> = rv
                 .accessible_selection_rects()
                 .into_iter()
                 .map(|mut b| {
-                    b.origin.x -= origin.x;
-                    b.origin.y -= origin.y;
+                    b.origin -= origin;
                     b
                 })
                 .collect();
@@ -2937,8 +3039,8 @@ fn sink(rv: Rv) -> impl IntoElement {
         .element_ref(&rv.input)
         .focusable(true)
         .absolute()
-        .left(move || Length::from(at.get().x))
-        .top(move || Length::from(at.get().y))
+        .left(move || Length::from(at.get().0.x))
+        .top(move || Length::from(at.get().0.y))
         .w(px(1.0))
         .h(px(SINK_HEIGHT))
         .pointer_events(PointerEvents::None)
@@ -3051,6 +3153,9 @@ impl Rv {
             return;
         }
         let was = geo.frames.insert(id, (parent, frame));
+        if parent != Some(DOC) {
+            geo.block_rooms.get_mut().remove(&id);
+        }
         drop(geo);
         if parent == Some(DOC) || was.is_some_and(|(p, _)| p == Some(DOC)) {
             self.document_frames_changed();

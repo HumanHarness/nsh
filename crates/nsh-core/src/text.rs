@@ -13,8 +13,8 @@ use crate::{
     ops::{EventMask, NodeId},
     style::{
         Color, DecorationStyle, EllipsizeMode, FontFamily, FontFeatureSettings, FontSmoothing,
-        FontVariant, TextAlign, TextDecoration, TextShadow, TextStyle, TextTransform,
-        VerticalAlign,
+        FontVariant, FontVariationSettings, TextAlign, TextDecoration, TextShadow, TextStyle,
+        TextTransform, VerticalAlign,
     },
 };
 
@@ -58,6 +58,8 @@ pub struct ResolvedTextStyle {
     pub font_variant: FontVariant,
     /// Explicit OpenType features, overriding variant tags.
     pub font_feature_settings: FontFeatureSettings,
+    /// The variable font axes set (`fontVariationSettings`), `wght` over `fontWeight`.
+    pub font_variation_settings: FontVariationSettings,
     /// How glyph edges are smoothed. `None` leaves the rendering context's default in place.
     pub font_smoothing: Option<FontSmoothing>,
     /// The background of the nested text this run is in (drawing only).
@@ -215,6 +217,7 @@ impl Default for ResolvedTextStyle {
             transform: TextTransform::None,
             font_variant: FontVariant(0),
             font_feature_settings: FontFeatureSettings::default(),
+            font_variation_settings: FontVariationSettings::default(),
             font_smoothing: None,
             background: None,
             hidden: false,
@@ -271,6 +274,9 @@ impl ResolvedTextStyle {
             font_feature_settings: style
                 .font_feature_settings
                 .unwrap_or(self.font_feature_settings),
+            font_variation_settings: style
+                .font_variation_settings
+                .unwrap_or(self.font_variation_settings),
             font_smoothing: style.font_smoothing.or(self.font_smoothing),
             background: self.background,
             hidden: self.hidden,
@@ -320,6 +326,7 @@ impl ResolvedTextStyle {
             && self.letter_spacing == other.letter_spacing
             && self.font_variant == other.font_variant
             && self.font_feature_settings == other.font_feature_settings
+            && self.font_variation_settings == other.font_variation_settings
             && self.baseline_shift == other.baseline_shift
     }
 }
@@ -661,16 +668,22 @@ impl AttachmentAlignments {
         self.values.is_empty() && self.baselines.is_empty() && self.shifts.is_empty()
     }
 
-    /// The text's layout hash including attachment alignment.
-    pub fn layout_hash(&self, text: &AttributedText) -> u64 {
+    /// Whether the two texts have the same layout hash when `merge_paint_spans`
+    /// controls whether adjacent paint-only spans coalesce.
+    pub(crate) fn layout_hash_for(&self, text: &AttributedText, merge_paint_spans: bool) -> u64 {
         if self.is_empty() {
-            return text.layout_hash();
+            return text.layout_hash_for(merge_paint_spans);
         }
         use std::hash::{Hash, Hasher};
         let mut h = std::collections::hash_map::DefaultHasher::new();
-        text.layout_hash().hash(&mut h);
+        text.layout_hash_for(merge_paint_spans).hash(&mut h);
         self.hash(&mut h);
         h.finish()
+    }
+
+    /// The text's layout hash including attachment alignment.
+    pub fn layout_hash(&self, text: &AttributedText) -> u64 {
+        self.layout_hash_for(text, false)
     }
 }
 
@@ -864,6 +877,7 @@ impl AttributedText {
             && a.italic == b.italic
             && a.font_variant == b.font_variant
             && a.font_feature_settings == b.font_feature_settings
+            && a.font_variation_settings == b.font_variation_settings
     }
 
     /// The largest clamped font size across spans (`14 pt` when empty) and
@@ -1496,6 +1510,21 @@ impl AttributedText {
     /// True if both texts lay out identically: same characters, runs,
     /// metrics and alignment. Decorative attributes (colors) are ignored.
     pub fn layout_eq(&self, other: &Self) -> bool {
+        self.layout_eq_for(other, false)
+    }
+
+    /// Like [`Self::layout_eq`], coalescing contiguous non-empty spans whose
+    /// layout metrics match when `merge_paint_spans` is `true`
+    /// ([`TextEngine::shapes_across_paint_spans`]).
+    pub(crate) fn layout_eq_for(&self, other: &Self, merge_paint_spans: bool) -> bool {
+        let spans_eq = if merge_paint_spans {
+            spans_layout_eq(&self.spans, &other.spans)
+        } else {
+            self.spans.len() == other.spans.len()
+                && self.spans.iter().zip(&other.spans).all(|(a, b)| {
+                    a.start == b.start && a.end == b.end && a.style.layout_eq(&b.style)
+                })
+        };
         self.align == other.align
             && self.paragraph_strut_layout_eq(other)
             && self.writing_direction == other.writing_direction
@@ -1506,28 +1535,29 @@ impl AttributedText {
             && self.no_wrap == other.no_wrap
             && self.text == other.text
             && self.attachments == other.attachments
-            && self.spans.len() == other.spans.len()
-            && self
-                .spans
-                .iter()
-                .zip(&other.spans)
-                .all(|(a, b)| a.start == b.start && a.end == b.end && a.style.layout_eq(&b.style))
+            && spans_eq
     }
 
     /// A 64-bit hash of everything [`AttributedText::layout_eq`] compares.
     /// SipHash (not Fx): it keys a cache without a full equality check.
     pub fn layout_hash(&self) -> u64 {
+        self.layout_hash_for(false)
+    }
+
+    /// Like [`Self::layout_hash`], matching [`Self::layout_eq_for`].
+    pub(crate) fn layout_hash_for(&self, merge_paint_spans: bool) -> u64 {
         let mut h = std::hash::DefaultHasher::new();
         self.text.hash(&mut h);
         let strut = self.paragraph_strut_or_first();
-        strut.line_height.0.to_bits().hash(&mut h);
+        points_bits(strut.line_height).hash(&mut h);
         (
-            strut.font_size.0.to_bits(),
+            points_bits(strut.font_size),
             strut.font_weight,
             strut.font_family,
             strut.italic,
             strut.font_variant,
             strut.font_feature_settings,
+            strut.font_variation_settings,
         )
             .hash(&mut h);
         (
@@ -1538,25 +1568,73 @@ impl AttributedText {
         )
             .hash(&mut h);
         (self.max_lines, self.ellipsize, self.no_wrap).hash(&mut h);
-        for s in &self.spans {
-            (s.start, s.end, s.style.font_weight).hash(&mut h);
-            (
-                s.style.font_family,
-                s.style.italic,
-                s.style.font_variant,
-                s.style.font_feature_settings,
-            )
-                .hash(&mut h);
-            s.style.font_size.0.to_bits().hash(&mut h);
-            s.style.line_height.0.to_bits().hash(&mut h);
-            s.style.letter_spacing.0.to_bits().hash(&mut h);
-            s.style.baseline_shift.0.to_bits().hash(&mut h);
+        let hash_run =
+            |h: &mut std::hash::DefaultHasher, start: u32, end: u32, style: &ResolvedTextStyle| {
+                (start, end, style.font_weight).hash(h);
+                (
+                    style.font_family,
+                    style.italic,
+                    style.font_variant,
+                    style.font_feature_settings,
+                    style.font_variation_settings,
+                )
+                    .hash(h);
+                points_bits(style.font_size).hash(h);
+                points_bits(style.line_height).hash(h);
+                points_bits(style.letter_spacing).hash(h);
+                points_bits(style.baseline_shift).hash(h);
+            };
+        if merge_paint_spans {
+            for (start, end, style) in layout_runs(&self.spans) {
+                hash_run(&mut h, start, end, style);
+            }
+        } else {
+            self.spans.len().hash(&mut h);
+            for span in &self.spans {
+                hash_run(&mut h, span.start, span.end, &span.style);
+            }
         }
         for a in &self.attachments {
-            (a.index, a.width.0.to_bits(), a.height.0.to_bits()).hash(&mut h);
+            (a.index, points_bits(a.width), points_bits(a.height)).hash(&mut h);
         }
         h.finish()
     }
+}
+
+/// Maximal contiguous runs of `spans` with the same layout metrics
+/// ([`ResolvedTextStyle::layout_eq`]), skipping empty spans: runs split
+/// only by colors, decorations, backgrounds or `hidden` coalesce.
+fn layout_runs(spans: &[TextSpan]) -> impl Iterator<Item = (u32, u32, &ResolvedTextStyle)> {
+    let mut iter = spans.iter().filter(|s| s.start < s.end).peekable();
+    std::iter::from_fn(move || {
+        let first = iter.next()?;
+        let mut end = first.end;
+        while let Some(next) = iter.next_if(|s| s.start == end && first.style.layout_eq(&s.style)) {
+            end = next.end;
+        }
+        Some((first.start, end, &first.style))
+    })
+}
+
+/// Whether two span lists cover the same characters with the same layout
+/// metrics ([`layout_runs`]).
+fn spans_layout_eq(a: &[TextSpan], b: &[TextSpan]) -> bool {
+    let (mut a, mut b) = (layout_runs(a), layout_runs(b));
+    loop {
+        match (a.next(), b.next()) {
+            (None, None) => return true,
+            (Some((a_start, a_end, a_style)), Some((b_start, b_end, b_style)))
+                if a_start == b_start && a_end == b_end && a_style.layout_eq(b_style) => {}
+            _ => return false,
+        }
+    }
+}
+
+/// Bits of `v` for [`AttributedText::layout_hash`], collapsing `-0.0` and
+/// `+0.0` as `Points`'s `PartialEq` does.
+#[inline]
+fn points_bits(v: Points) -> u32 {
+    if v.0 == 0.0 { 0 } else { v.0.to_bits() }
 }
 
 /// An immutable, fully laid out text produced by a [`TextEngine`] on the
@@ -1682,6 +1760,14 @@ pub trait TextEngine {
     /// Size of the prepared text with an optional maximum width.
     fn measure(&self, prepared: &Self::Prepared, max_width: Option<Points>) -> Size<Points>;
 
+    /// Unrounded advance width of the prepared text laid out on one line.
+    /// Engines that round the layout box in [`Self::measure`] can return the
+    /// fractional width here so callers such as canvas `measureText` do not
+    /// accumulate rounding across successive runs.
+    fn measure_advance(&self, prepared: &Self::Prepared) -> Points {
+        self.measure(prepared, None).width
+    }
+
     /// How far below the text's top its first line's baseline is, laid out
     /// `width` wide: a flex container aligning by baseline
     /// (`align-items: baseline`) lines its items up by it, as CSS does. An
@@ -1699,7 +1785,7 @@ pub trait TextEngine {
     }
 
     /// Whether the editable input's native text honors explicit OpenType
-    /// feature settings. If not, the core measures its value and field
+    /// features and variable font axes. If not, the core measures its value and field
     /// sample without them, while still allowing them on the placeholder.
     #[doc(hidden)]
     fn supports_input_font_features(&self) -> bool {
@@ -1725,6 +1811,20 @@ pub trait TextEngine {
     /// of what is hidden alone keeps them: no new typesetting, measurement
     /// or layout, only the new text mounted with the layout already drawn.
     fn draws_colors_from_text(&self) -> bool {
+        false
+    }
+
+    /// Whether adjacent spans that differ only in paint attributes (colors,
+    /// decorations, backgrounds and [`ResolvedTextStyle::hidden`]) shape and
+    /// measure identically to a single merged span.
+    ///
+    /// Defaults to `false`, because engines that shape each span separately
+    /// (such as the web DOM or platforms attaching metric spans per run) may
+    /// produce a different advance across a span boundary. Engines that shape
+    /// across paint-only boundaries can override this to `true` so visibility
+    /// and color-only changes keep cached measurements.
+    #[doc(hidden)]
+    fn shapes_across_paint_spans(&self) -> bool {
         false
     }
 
@@ -1791,6 +1891,27 @@ pub trait TextEngine {
         let _ = data;
         Err("this text engine does not support custom fonts".to_owned())
     }
+
+    /// Registers a font directly from its file on disk, avoiding an in-memory
+    /// read when the text engine supports file-backed loading.
+    ///
+    /// Engines that support file-backed loading invoke `resolve` to locate the
+    /// font file on disk; byte-only engines inherit the default implementation
+    /// and never call `resolve`.
+    ///
+    /// Returns `Ok(true)` if the font was registered from the resolved path (or
+    /// was already registered), `Ok(false)` if the caller should fall back to
+    /// reading the bytes and calling [`TextEngine::register_font`] (including
+    /// when `resolve` returns `None`), or `Err` if file-backed registration
+    /// failed.
+    #[doc(hidden)]
+    fn register_font_file(
+        &self,
+        resolve: &mut dyn FnMut() -> Option<std::path::PathBuf>,
+    ) -> Result<bool, String> {
+        let _ = resolve;
+        Ok(false)
+    }
 }
 
 /// A shared engine, e.g. one the core lays text out with and canvas
@@ -1835,6 +1956,10 @@ impl<T: TextEngine> TextEngine for std::rc::Rc<T> {
         (**self).draws_colors_from_text()
     }
 
+    fn shapes_across_paint_spans(&self) -> bool {
+        (**self).shapes_across_paint_spans()
+    }
+
     fn uniform_input_line_height(&self) -> bool {
         (**self).uniform_input_line_height()
     }
@@ -1845,6 +1970,10 @@ impl<T: TextEngine> TextEngine for std::rc::Rc<T> {
 
     fn measure(&self, prepared: &Self::Prepared, max_width: Option<Points>) -> Size<Points> {
         (**self).measure(prepared, max_width)
+    }
+
+    fn measure_advance(&self, prepared: &Self::Prepared) -> Points {
+        (**self).measure_advance(prepared)
     }
 
     fn first_baseline(&self, prepared: &Self::Prepared, width: Points) -> Option<Points> {
@@ -1877,6 +2006,13 @@ impl<T: TextEngine> TextEngine for std::rc::Rc<T> {
 
     fn register_font(&self, data: &[u8]) -> Result<(), String> {
         (**self).register_font(data)
+    }
+
+    fn register_font_file(
+        &self,
+        resolve: &mut dyn FnMut() -> Option<std::path::PathBuf>,
+    ) -> Result<bool, String> {
+        (**self).register_font_file(resolve)
     }
 }
 
@@ -2521,10 +2657,15 @@ pub(crate) struct MeasureCache<P> {
     /// The commit of a burst of resizes under way (`Core::set_resizing`):
     /// text it did not find near the screen is not measured.
     pub(crate) resizing: Option<u32>,
-    /// The height of a line of each style (with the paragraph's strut) a
-    /// text far from the screen was estimated in, measured on one
-    /// character ([`MeasureCache::line`]): a few styles make most texts.
-    lines: Vec<(ResolvedTextStyle, Option<ResolvedTextStyle>, Points)>,
+    /// The height and optional first-line baseline of each style (with the
+    /// paragraph's strut) a text far from the screen was estimated in, measured
+    /// on one character ([`MeasureCache::line`], [`MeasureCache::line_baseline`]):
+    /// a few styles make most texts.
+    lines: Vec<LineMetrics>,
+    /// Monotonic commit counter bumped at the start of `Core::commit_items`:
+    /// deferred estimates created in the current commit never set
+    /// `resize_settling` when realized in a later round of the same commit.
+    pub(crate) commit_seq: u64,
     /// How many times the text engine measured a text, which no clearing
     /// resets ([`crate::WorkCounts::text_measures`]).
     pub(crate) measures: u64,
@@ -2555,6 +2696,15 @@ pub(crate) struct MeasureCache<P> {
     pub(crate) kept_by_commit: bool,
     /// Typesetting states equal texts share ([`SharedPrepared`]).
     pub(crate) shared: SharedPrepared<P>,
+}
+
+/// Cached one-character line height and lazily computed first-line baseline
+/// for deferred text estimation (`core/text_measure.rs`).
+struct LineMetrics {
+    style: ResolvedTextStyle,
+    strut: Option<ResolvedTextStyle>,
+    height: Points,
+    baseline: Option<Option<Points>>,
 }
 
 /// The typesetting state ([`TextEngine::Prepared`]) of the texts a
@@ -2700,6 +2850,7 @@ impl<P> Default for MeasureCache<P> {
             cell: None,
             resizing: None,
             lines: Vec::new(),
+            commit_seq: 0,
             measures: 0,
             hits: 0,
             prepares: 0,
@@ -2715,13 +2866,20 @@ impl<P> Default for MeasureCache<P> {
 }
 
 impl<P> MeasureCache<P> {
-    const GENERATION: usize = 512;
+    /// The most sizes per generation. A page holds about as many texts as
+    /// one generation: a table of 150 rows by 6 columns (900 texts) swapped
+    /// out and back in finds all of them, where 512 measured most of them
+    /// again. A size is a few bytes.
+    const GENERATION: usize = 2048;
     /// The most line heights [`MeasureCache::learn_line`] keeps; a text in
     /// another style is estimated as before.
     const LINES: usize = 32;
     /// The most final layouts per generation ([`MeasureCache::laid_out`]):
-    /// both generations hold as many as the sizes' ones.
-    const LAYOUTS: usize = 512;
+    /// both generations hold as many as the sizes' ones, so a page shown
+    /// again (a tab switched back) takes its texts' layouts instead of
+    /// typesetting each again. Only texts that left the screen cost memory
+    /// here: the shown ones hold their layouts anyway.
+    const LAYOUTS: usize = 2048;
     /// Retained capacity ceiling for [`Self::prepared_layouts`] between
     /// commits so a large initial mount does not keep a large scratch buffer.
     pub(crate) const PREPARED_SCRATCH_CAP: usize = 256;
@@ -2815,8 +2973,8 @@ impl<P> MeasureCache<P> {
     ) -> Option<Points> {
         self.lines
             .iter()
-            .find(|(s, t, _)| s == style && t == strut)
-            .map(|&(_, _, line)| line)
+            .find(|entry| entry.style == *style && entry.strut == *strut)
+            .map(|entry| entry.height)
     }
 
     /// Keeps the height of a line of text in `style` under `strut`, up to
@@ -2827,8 +2985,77 @@ impl<P> MeasureCache<P> {
         strut: Option<ResolvedTextStyle>,
         line: Points,
     ) {
+        if let Some(entry) = self
+            .lines
+            .iter_mut()
+            .find(|entry| entry.style == style && entry.strut == strut)
+        {
+            entry.height = line;
+            return;
+        }
         if self.lines.len() < Self::LINES {
-            self.lines.push((style, strut, line));
+            self.lines.push(LineMetrics {
+                style,
+                strut,
+                height: line,
+                baseline: None,
+            });
+        }
+    }
+
+    /// Whether `(style, strut)` is already in [`Self::lines`] or there is room
+    /// to store it, so deferred baseline estimation never prepares a sample
+    /// that cannot be cached.
+    pub(crate) fn can_cache_line(
+        &self,
+        style: &ResolvedTextStyle,
+        strut: &Option<ResolvedTextStyle>,
+    ) -> bool {
+        self.lines.len() < Self::LINES
+            || self
+                .lines
+                .iter()
+                .any(|entry| entry.style == *style && entry.strut == *strut)
+    }
+
+    /// The first-line baseline of text in `style` under `strut`, when already
+    /// measured and kept by [`MeasureCache::learn_line_baseline`].
+    pub(crate) fn line_baseline(
+        &self,
+        style: &ResolvedTextStyle,
+        strut: &Option<ResolvedTextStyle>,
+    ) -> Option<Option<Points>> {
+        self.lines
+            .iter()
+            .find(|entry| entry.style == *style && entry.strut == *strut)
+            .and_then(|entry| entry.baseline)
+    }
+
+    /// Keeps the height and first-line baseline of text in `style` under
+    /// `strut`, up to [`MeasureCache::LINES`] styles.
+    pub(crate) fn learn_line_baseline(
+        &mut self,
+        style: ResolvedTextStyle,
+        strut: Option<ResolvedTextStyle>,
+        line: Points,
+        baseline: Option<Points>,
+    ) {
+        if let Some(entry) = self
+            .lines
+            .iter_mut()
+            .find(|entry| entry.style == style && entry.strut == strut)
+        {
+            entry.height = line;
+            entry.baseline = Some(baseline);
+            return;
+        }
+        if self.lines.len() < Self::LINES {
+            self.lines.push(LineMetrics {
+                style,
+                strut,
+                height: line,
+                baseline: Some(baseline),
+            });
         }
     }
 
@@ -3008,22 +3235,29 @@ mod tests {
         let boxed = Size::new(Points(10.0), Points(10.0));
         let layout = || TextLayout(Arc::new(()));
         let key = |hash| MeasureCache::<()>::laid_key(hash, boxed);
-        // 0..512 fill a generation; 1000..1512 push them to the older one.
-        for hash in (0..512).chain(1000..1512) {
+        // One generation of keys fills it; another pushes it to the older one.
+        let n = MeasureCache::<()>::LAYOUTS as u64;
+        for hash in (0..n).chain(10_000..10_000 + n) {
             cache.insert_laid(hash, boxed, &text, &options, layout());
         }
-        assert!(cache.laid.contains_key(&key(1511)));
+        assert!(cache.laid.contains_key(&key(10_000 + n - 1)));
         assert!(cache.laid_previous.contains_key(&key(0)));
         // Overwriting a layout of the full current generation takes no new place.
-        cache.insert_laid(1000, boxed, &text, &options, layout());
-        assert_eq!((cache.laid.len(), cache.laid_previous.len()), (512, 512));
+        cache.insert_laid(10_000, boxed, &text, &options, layout());
+        assert_eq!(
+            (cache.laid.len(), cache.laid_previous.len()),
+            (n as usize, n as usize)
+        );
         assert!(
             cache.laid_previous.contains_key(&key(0)),
             "the older generation stands"
         );
         // A new key does push it out, from both generations.
-        cache.insert_laid(2000, boxed, &text, &options, layout());
-        assert_eq!((cache.laid.len(), cache.laid_previous.len()), (1, 512));
+        cache.insert_laid(20_000, boxed, &text, &options, layout());
+        assert_eq!(
+            (cache.laid.len(), cache.laid_previous.len()),
+            (1, n as usize)
+        );
         assert!(!cache.laid_previous.contains_key(&key(0)));
         assert!(!cache.laid.contains_key(&key(0)));
     }
@@ -3032,14 +3266,21 @@ mod tests {
     fn a_size_overwritten_in_a_full_generation_keeps_the_older_ones() {
         let mut cache = MeasureCache::<()>::default();
         let size = Size::new(Points(1.0), Points(1.0));
-        // 0..512 fill a generation; 1000..1512 push them to the older one.
-        for hash in (0..512).chain(1000..1512) {
+        // One generation of keys fills it; another pushes it to the older one.
+        let n = MeasureCache::<()>::GENERATION as u64;
+        for hash in (0..n).chain(10_000..10_000 + n) {
             cache.insert(hash, None, size);
         }
-        assert_eq!((cache.current.len(), cache.previous.len()), (512, 512));
+        assert_eq!(
+            (cache.current.len(), cache.previous.len()),
+            (n as usize, n as usize)
+        );
         // Overwriting a size of the full current generation takes no new place.
-        cache.insert(1000, None, Size::new(Points(2.0), Points(2.0)));
-        assert_eq!((cache.current.len(), cache.previous.len()), (512, 512));
+        cache.insert(10_000, None, Size::new(Points(2.0), Points(2.0)));
+        assert_eq!(
+            (cache.current.len(), cache.previous.len()),
+            (n as usize, n as usize)
+        );
         assert!(
             cache
                 .previous
@@ -3048,8 +3289,8 @@ mod tests {
         );
         // A new key does push it out. Checked without `get`: a hit there
         // promotes its key and pushes the generation out by itself.
-        cache.insert(2000, None, size);
-        assert_eq!((cache.current.len(), cache.previous.len()), (1, 512));
+        cache.insert(20_000, None, size);
+        assert_eq!((cache.current.len(), cache.previous.len()), (1, n as usize));
         assert!(
             !cache
                 .previous
@@ -3230,6 +3471,24 @@ mod tests {
     }
 
     #[test]
+    fn font_axes_are_part_of_text_measurement_identity() {
+        let style = ResolvedTextStyle {
+            font_variation_settings: FontVariationSettings::parse("'wdth' 75, 'GRAD' 150").unwrap(),
+            ..Default::default()
+        };
+        let mut a = AttributedText::default();
+        a.push("123", style);
+        let mut b = a.clone();
+        b.spans[0].style.font_variation_settings =
+            FontVariationSettings::parse("'GRAD' 150.0, 'wdth' 75").unwrap();
+        assert!(a.layout_eq(&b));
+        assert_eq!(a.layout_hash(), b.layout_hash());
+        b.spans[0].style.font_variation_settings = Default::default();
+        assert!(!a.layout_eq(&b));
+        assert_ne!(a.layout_hash(), b.layout_hash());
+    }
+
+    #[test]
     fn italic_text_keeps_color_emoji_upright() {
         let italic = ResolvedTextStyle {
             italic: true,
@@ -3290,6 +3549,281 @@ mod tests {
         c.spans[0].style.font_size = px(15.0);
         assert!(!a.layout_eq(&c));
         assert_ne!(a.layout_hash(), c.layout_hash());
+    }
+
+    #[test]
+    fn layout_identity_coalesces_decorative_and_hidden_spans() {
+        let base = ResolvedTextStyle::default();
+        let mut whole = AttributedText {
+            paragraph_strut: Some(base),
+            ..Default::default()
+        };
+        whole.push("hello", base);
+        assert_eq!(whole.spans.len(), 1);
+
+        let mut split = AttributedText {
+            paragraph_strut: Some(base),
+            ..Default::default()
+        };
+        split.push(
+            "h",
+            ResolvedTextStyle {
+                color: Color(0xff00_00ff),
+                ..base
+            },
+        );
+        split.push("e", base.hide());
+        split.push(
+            "l",
+            ResolvedTextStyle {
+                decoration: TextDecoration {
+                    underline: true,
+                    line_through: false,
+                },
+                decoration_color: Some(Color(0x00ff_00ff)),
+                decoration_style: DecorationStyle::Dashed,
+                decoration_thickness: Some(px(2.0)),
+                underline_offset: Some(px(1.5)),
+                ..base
+            },
+        );
+        split.push(
+            "l",
+            ResolvedTextStyle {
+                decoration: TextDecoration {
+                    underline: false,
+                    line_through: true,
+                },
+                background: Some(TextBackground {
+                    color: Color(0x1122_33ff),
+                    radius: px(3.0),
+                    node: 7,
+                    top: px(1.0),
+                    bottom: px(1.0),
+                }),
+                ..base
+            },
+        );
+        split.push(
+            "o",
+            ResolvedTextStyle {
+                font_smoothing: Some(FontSmoothing::Antialiased),
+                ..base.hide()
+            },
+        );
+        assert_eq!(split.spans.len(), 5);
+        // Without engine opt-in (`merge_paint_spans = false`), span boundaries stay distinct.
+        assert!(!whole.layout_eq(&split));
+        assert!(!split.layout_eq(&whole));
+        assert_ne!(whole.layout_hash(), split.layout_hash());
+        // With `merge_paint_spans = true`, paint-only and hidden splits coalesce.
+        assert!(whole.layout_eq_for(&split, true));
+        assert!(split.layout_eq_for(&whole, true));
+        assert_eq!(whole.layout_hash_for(true), split.layout_hash_for(true));
+
+        // Revealing hidden letters one by one moves and merges span joints
+        // without changing layout identity or hash when coalescing is enabled.
+        for revealed in 0..=5 {
+            let mut step = AttributedText {
+                paragraph_strut: Some(base),
+                ..Default::default()
+            };
+            step.push(&"hello"[..revealed], base);
+            step.push(&"hello"[revealed..], base.hide());
+            assert!(whole.layout_eq_for(&step, true));
+            assert_eq!(whole.layout_hash_for(true), step.layout_hash_for(true));
+        }
+
+        // Empty spans in a directly constructed text are skipped, and `-0.0`
+        // hashes identically to `+0.0`.
+        let neg_zero = ResolvedTextStyle {
+            font_size: px(14.0),
+            line_height: Points(-0.0),
+            letter_spacing: Points(-0.0),
+            baseline_shift: Points(-0.0),
+            ..base
+        };
+        let with_empty = AttributedText {
+            text: "hello".into(),
+            paragraph_strut: Some(ResolvedTextStyle {
+                line_height: Points(-0.0),
+                ..base
+            }),
+            spans: vec![
+                TextSpan {
+                    start: 0,
+                    end: 0,
+                    style: ResolvedTextStyle {
+                        font_weight: 700,
+                        ..base
+                    },
+                },
+                TextSpan {
+                    start: 0,
+                    end: 2,
+                    style: neg_zero,
+                },
+                TextSpan {
+                    start: 2,
+                    end: 2,
+                    style: ResolvedTextStyle {
+                        font_size: px(24.0),
+                        ..base
+                    },
+                },
+                TextSpan {
+                    start: 2,
+                    end: 5,
+                    style: neg_zero.hide(),
+                },
+                TextSpan {
+                    start: 5,
+                    end: 5,
+                    style: base,
+                },
+            ],
+            ..Default::default()
+        };
+        assert!(whole.layout_eq_for(&with_empty, true));
+        assert_eq!(
+            whole.layout_hash_for(true),
+            with_empty.layout_hash_for(true)
+        );
+        // Even without coalescing, `-0.0` matches `+0.0` for identical span shapes.
+        let mut neg_whole = AttributedText {
+            paragraph_strut: Some(ResolvedTextStyle {
+                line_height: Points(-0.0),
+                ..base
+            }),
+            ..Default::default()
+        };
+        neg_whole.push("hello", neg_zero);
+        assert!(whole.layout_eq(&neg_whole));
+        assert_eq!(whole.layout_hash(), neg_whole.layout_hash());
+
+        let mut att_pos = whole.clone();
+        att_pos.attachments.push(TextAttachment {
+            index: 1,
+            width: Points::ZERO,
+            height: px(4.0),
+        });
+        let mut att_neg = whole.clone();
+        att_neg.attachments.push(TextAttachment {
+            index: 1,
+            width: Points(-0.0),
+            height: px(4.0),
+        });
+        assert!(att_pos.layout_eq(&att_neg));
+        assert_eq!(att_pos.layout_hash(), att_neg.layout_hash());
+        assert!(att_pos.layout_eq_for(&att_neg, true));
+        assert_eq!(att_pos.layout_hash_for(true), att_neg.layout_hash_for(true));
+    }
+
+    #[test]
+    fn layout_identity_distinguishes_metric_runs_and_gaps() {
+        let base = ResolvedTextStyle::default();
+        let mut whole = AttributedText {
+            paragraph_strut: Some(base),
+            ..Default::default()
+        };
+        whole.push("hello", base);
+
+        let variants = [
+            ResolvedTextStyle {
+                font_size: px(16.0),
+                ..base
+            },
+            ResolvedTextStyle {
+                font_weight: 700,
+                ..base
+            },
+            ResolvedTextStyle {
+                line_height: px(22.0),
+                ..base
+            },
+            ResolvedTextStyle {
+                font_family: Some(FontFamily::new("Mono")),
+                ..base
+            },
+            ResolvedTextStyle {
+                italic: true,
+                ..base
+            },
+            ResolvedTextStyle {
+                letter_spacing: px(1.0),
+                ..base
+            },
+            ResolvedTextStyle {
+                font_variant: FontVariant(FontVariant::SMALL_CAPS),
+                ..base
+            },
+            ResolvedTextStyle {
+                font_feature_settings: FontFeatureSettings::parse("'tnum'").unwrap(),
+                ..base
+            },
+            ResolvedTextStyle {
+                font_variation_settings: FontVariationSettings::parse("'wdth' 75").unwrap(),
+                ..base
+            },
+            ResolvedTextStyle {
+                baseline_shift: px(2.0),
+                ..base
+            },
+        ];
+        for changed in variants {
+            let mut mixed = AttributedText {
+                paragraph_strut: Some(base),
+                ..Default::default()
+            };
+            mixed.push("he", base);
+            mixed.push("llo", changed);
+            assert!(!whole.layout_eq(&mixed), "metric change must not coalesce");
+            assert!(!mixed.layout_eq(&whole), "symmetric");
+            assert_ne!(whole.layout_hash(), mixed.layout_hash());
+            assert!(!whole.layout_eq_for(&mixed, true));
+            assert_ne!(whole.layout_hash_for(true), mixed.layout_hash_for(true));
+        }
+
+        // Non-contiguous spans with a gap never coalesce across the gap.
+        let gapped = AttributedText {
+            text: "hello".into(),
+            paragraph_strut: Some(base),
+            spans: vec![
+                TextSpan {
+                    start: 0,
+                    end: 2,
+                    style: base,
+                },
+                TextSpan {
+                    start: 3,
+                    end: 5,
+                    style: base,
+                },
+            ],
+            ..Default::default()
+        };
+        assert!(!whole.layout_eq(&gapped));
+        assert!(!gapped.layout_eq(&whole));
+        assert_ne!(whole.layout_hash(), gapped.layout_hash());
+        assert!(!whole.layout_eq_for(&gapped, true));
+        assert_ne!(whole.layout_hash_for(true), gapped.layout_hash_for(true));
+
+        // A shorter span list never matches a longer one sharing its prefix.
+        let short = AttributedText {
+            text: "hello".into(),
+            paragraph_strut: Some(base),
+            spans: vec![TextSpan {
+                start: 0,
+                end: 2,
+                style: base,
+            }],
+            ..Default::default()
+        };
+        assert!(!short.layout_eq(&gapped));
+        assert!(!gapped.layout_eq(&short));
+        assert_ne!(short.layout_hash(), gapped.layout_hash());
+        assert!(!short.layout_eq_for(&gapped, true));
+        assert_ne!(short.layout_hash_for(true), gapped.layout_hash_for(true));
     }
 
     #[test]
@@ -4150,7 +4684,7 @@ impl TextGeometry {
     }
 }
 
-thread_local! {
+crate::pooled_thread_local! {
     static GEOMETRY: std::cell::RefCell<Option<TextGeometry>> =
         const { std::cell::RefCell::new(None) };
 }

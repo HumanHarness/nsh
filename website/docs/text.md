@@ -1,7 +1,7 @@
 ---
 title: Text
 description: Showing text with the text element in TSX and Rust - nested spans and links, inline views, fonts and decorations, truncation, system text size, selection and onTextLayout.
-order: 35
+order: 60
 group: ui
 ---
 
@@ -198,7 +198,7 @@ a nested `<Text>` they move its characters (a third or a fifth of the surroundin
 length moves them that far (`verticalAlign: 4`, `"0.25rem"`, a negative one lowers them; a percentage is of the
 span's line height). The line grows to hold the moved characters. The classes are `align-super`, `align-sub` and
 `align-[4px]`; in Rust `.align_super()` and `.align_sub()`. On an inline view or image they
-raise or lower the baseline it stands on. They are drawn on macOS, iOS, Android and the web; Linux, Windows and GPUI
+raise or lower the baseline it stands on. They are drawn on macOS, iOS, Windows, Android and the web; Linux and GPUI
 lay shifted characters on the baseline for now, and move inline views.
 
 ```tsx
@@ -248,6 +248,7 @@ baseline. A view without text (an image, a colored box) stands on its bottom edg
 | `textDecorationThickness`, `textUnderlineOffset` | Points, or `"auto"` (thickness also `"from-font"`) | `.text_decoration_thickness(px(..))`, `.underline_offset(px(..))` |
 | `textShadow` | CSS's `text-shadow`, a shadow behind the glyphs: `"2px 2px 4px rgb(0 0 0 / 0.6)"` (offsets, blur, color), or its layers as numbers, `[{ x: 2, y: 2, blur: 4, color: "#00000099" }]`; several layers draw as the widest | `.text_shadow([TextShadow { .. }])`, `.text_shadow_sm()`, ..., `.text_shadow_color(..)` |
 | `fontVariant` | OpenType features: `["tabular-nums"]`, `"small-caps"`, `"oldstyle-nums"`, `"lining-nums"`, `"proportional-nums"` | `.tabular_nums()`, `.small_caps()`, `.oldstyle_nums()`, `.lining_nums()`, `.proportional_nums()` |
+| `fontFeatureSettings`, `fontVariationSettings` | CSS text: OpenType features by tag (`"'liga' off"`), and the axes of a variable font (`"'GRAD' 150, 'wdth' 75"`); see [Fonts](./fonts.md#variable-fonts) | `.font_feature_settings(..)`, `.font_variation_settings(..)` |
 | `writingDirection` | `"auto"`, `"ltr"`, `"rtl"`: the base direction of the paragraph | `.writing_direction(WritingDirection::Rtl)` |
 | `fontSmoothing` | Inherited glyph rendering. The default is `"auto"`, which uses platform rendering. Choose `"antialiased"` for lighter grayscale rendering on macOS. | `.font_smoothing(FontSmoothing::Antialiased)` |
 

@@ -197,7 +197,7 @@ CARGO_TARGET_WASM32_WASIP1_RUNNER="node $PWD/.github/ci/wasi-test.mjs" cargo tes
 `crates/nsh-cli/src/web.rs`. The CLI finds the runtimes as it finds the others (`runtime::web`, `WebKind::Browser` /
 `Dev`): `runtime/web/nsh-browser.wasm`, `nsh-dev.wasm`, `browser/` and `nsh.js` in the distribution (`cargo xtask dist` puts them there);
 in a checkout it builds `nsh-platform-web` with `--profile web --target wasm32-unknown-unknown` whatever its own
-profile (a debug build is several times larger and slower; `AR_wasm32_unknown_unknown` defaults to `llvm-ar`), with
+profile (a debug build is several times larger and slower; `AR_wasm32_unknown_unknown` defaults to `llvm-ar`, and on Windows `runtime::web_build_flags` resolves `clang.exe` and `llvm-ar.exe` from `LIBCLANG_PATH` or `Program Files\LLVM\bin` when neither `PATH` nor a `CC`/`AR` variable names one), with
 `--no-default-features --features published-page` for the published one and `--no-default-features --features dev` for the development host's, copies the result to `nsh-browser.wasm` / `nsh-dev.wasm` next to it (both
 build to the same file) and takes `nsh.js` from the crate.
 
@@ -295,7 +295,10 @@ the components it registers by name (`ComponentElement::by_name`, told apart per
 they reach, so making one component by name does not keep every part. The `nsh_feature_shader` gate (naga's GLSL ES
 back end) goes the same way when no code reachable from the other exports (and the part gates that stay) makes a shader view
 or a shader transition (`nsh_core::element::__private::SHADER_USE_MARKER`, the function every `shader()`-like
-constructor and `transition_shader` calls, kept by a test in `nsh-core`). A runtime with every
+constructor and `transition_shader` calls, kept by a test in `nsh-core`). A TSX app's runtime has it where the app's
+JS shows a shader, and also where the Rust code of the app's own UI sets does (`web::place_shader_gate`): in the main module
+when code linked there does, otherwise as a side module loaded before the parts that do, and not at all when nothing
+does. A runtime with every
 component (the website's, the development host's) serves every app.
 
 The WOFF/WOFF2 decoder is a gate like the others: linked when the app's own fonts need it at start, otherwise loaded
@@ -331,11 +334,14 @@ older shells lack without failing to link) counts those names: the runtime links
 A namespace used any other way, including as a method call's receiver (`base.method()`), keeps every gate
 and the full catalog (`web::whole_because` says why).
 
-Each part of `nsh/base` (`nsh_base::parts::ALL`) reaches the runtime through its gate, `nsh_part_<name>`, which
-`base_parts!` in `crates/nsh-platform-web/src/lib.rs` exports and `nsh.js` calls at instantiation; a part without
-one is never registered, so an app importing its exports fails to link in the browser ("does not provide an export
-named …"). The macro checks at compile time that it lists every part, so a new part of `nsh/base` adds its line
-there.
+Each part of `nsh/base` (`nsh_base::parts::ALL`) and each core control family (`nsh_base::parts::CONTROL_PART_NAMES`)
+reaches the runtime through its gate, `nsh_part_<name>`, which `base_parts!` and `base_control_parts!` in
+`crates/nsh-platform-web/src/lib.rs` export and `nsh.js` calls at instantiation; a part without one is never
+registered, so an app importing its exports fails to link in the browser ("does not provide an export named …"). The
+macros check at compile time that they list every part and control family, so a new one adds its line there. On TSX
+web runtimes, `nsh_part_core` registers only `core_base` (the `Scrollbar` and `AlertDialog` modules and the built-in
+scroll bar factory), while each core control family (`nsh_part_button`, `nsh_part_accordion`, etc.) links only when a
+chunk imports one of its components (or takes `nsh/base` whole).
 
 An app's own UI set reaches its runtime the same way: one gate for a set made of a function (`ui_set!`), one per part
 for a set `#[native_module]` split (a part per component its function registers through a chain of the registry's own
@@ -358,7 +364,12 @@ the parts of components it makes by type register before it starts, and a compon
 (`ComponentElement::by_name`) loads with its part when first made, like a part of `nsh/base`; the generated library
 tells the runtime which component each such part registers (`ui_set_parts_on_demand`). A set whose only component
 in a part of its own is the root, always made by type, registers whole, and only a runtime with a part to load on
-demand is built with `nsh-platform-web`'s `rust-app-parts`, so the others link none of that path. This is the Rust
+demand is built with `nsh-platform-web`'s `rust-app-parts`, so the others link none of that path. A TSX entry
+whose Rust code makes a component of the app's own sets only by name (a Rust shell picking its pages) gets the same
+boundary: the TSX runtime's library exports `nsh_feature_app_parts` (the table, and the requester, feature
+`app-parts`), and `nsh package` splits off, of the parts the JS imports leave out, those whose component the code it
+links makes by name (`web::tsx_app_parts`, `prune::unused_app_parts`), keeping that gate in the main module only
+then; `nsh/base`'s parts still follow the imports. This is the Rust
 counterpart of a TSX app's `import()`: the boundary is a component of the app's set, so a screen's own code moves with
 the components it makes by type. A component made by name reads the same context and takes the same Rust props as
 one made by type, also when its part loads after its element was built. A part whose download failed is loaded again
@@ -465,15 +476,26 @@ reloads (one that finds none, a session still starting, connects again). Neither
 
 A Rust app (`nsh.json` `"root"`: `rust_app::RootConfig`, its entry the `nsh.json`, `rust_app::is_root`) has no JS
 at all: its member `rust-web` is `nsh-platform-web` **without the feature `browser-core`** (no browser host, the
-engine without `js`) and `nsh_platform_web::rust_app!(sets, app_root())`, whose `nsh_app_init` also registers the
-root (`set_root`); `app_root()` is generated from `"root"`, `"theme"` (compiled in with `include_str!`) and
-`"appearance"` (`Root::appearance`). Its `sets` take `nsh/base`'s core part only
-(`nsh_base::registry_of([parts::core])`, `RustApp::write_rust_web_lib`), not `nsh_base::registry()`: with no JS, the root
-makes each component by type (`nsh_base::select()`), which links that component where it is used, or by name for
-what loads on demand (above), and the set gives the theme's tokens and the built-in scroll bars. Registering every
-part would link every component of `nsh/base` into the module, and for the same reason the runtime (feature
-`rust-parts`) has no `nsh/base` default of its own: it serves the sets `rust_app!` gave, plus the parts, of
-`nsh/base` and of the app's own sets, whose gates ran. The page calls `player.runRust()` (`nsh_start_rust`) instead of `runModule`:
+engine without `js`), `nsh-base` with `default-features = false`, and `nsh_platform_web::rust_app!(sets, app_root())`,
+whose `nsh_app_init` also registers the root (`set_root`); `app_root()` is generated from `"root"`, `"theme"` (compiled
+in with `include_str!`) and `"appearance"` (`Root::appearance`). Optional `nsh-platform-web` features (`shader`,
+`editor`, `emoji-picker`, `highlight`, `math`, `plot`, `rich-editor`, `term`) are off on `rust-parts` and forwarded at
+build time only when the app's crates, `rust_code_features`, or `nsh.json` `"features"` need them (`rust_web_features`),
+so an app that does not use shaders or optional `nsh-base` parts does not compile naga, syntect, or `math`'s C `zstd`
+library on wasm32. Its `sets` start with `nsh_base::registry_of([])`
+(`RustApp::write_rust_web_lib`), which supplies theme tokens. Rust scroll bar themes carry their maker
+(`ScrollbarSetting::ThemeValue` and `set_scrollbar_theme`). Registering `parts::core` here would make every
+control's factory reachable from `nsh_app_init`, even in a text-only app.
+
+A control made by type links where the app uses it. For `ComponentElement::by_name`, the Rust runtime
+(`rust-parts`) splits the controls of `parts::core` into families, such as `nsh_part_button` and
+`nsh_part_accordion`. The same list in `nsh-base` generates the registrations, the gates and the lookup
+by name. The lookup has no function pointers, so `prune::unused_gates` can drop unused families.
+The TSX runtime exports the same per-family `nsh_part_<control>` gates (`base_control_parts!`) and keeps
+`nsh_part_core` for `core_base` (the `Scrollbar` and `AlertDialog` modules and the source for JSON
+scroll bar themes), linking only the families and infrastructure each chunk imports.
+
+The page calls `player.runRust()` (`nsh_start_rust`) instead of `runModule`:
 the packaged page when `app.rust` is set (no `app.js`), the dev page (`{{rust}}`) once the dev server greets it; the
 dev session publishes no bundles (`DevSession::rust_root`). The browser host's exports (`nsh_browser_*`) are
 `cfg(feature = "browser-core")`. The runtime builds to
@@ -546,6 +568,11 @@ The browser calls the glue's closures outside any `nsh_*` call (a WebSocket mess
 the page pump: `LocalEngine::set_wake` hooks the engine's notifications to the `request_pump` import, which
 `Player.requestPump` coalesces into one `nsh_pump`.
 
+The app's own timers and promises are the browser's too: nothing pumps after one. So whatever `web/browser/` calls that
+queues work for the core asks for a pump itself, with the `wake` its module is given (`requestPump`). A write without it
+shows at the engine's next deadline or the next input. `browser-check.py` (`idle-writes`) writes from a timer while the
+engine has nothing due.
+
 ## What WebAssembly changes in the shared crates
 
 - **No threads.** `nsh_engine::LocalEngine` drives the engine from the host's event loop: `pump()` handles what was
@@ -554,6 +581,10 @@ the page pump: `LocalEngine::set_wake` hooks the engine's notifications to the `
   coming cannot hold off timers and commits, and what the rounds leave calls the `set_wake` wake. The threaded
   `Engine` and `LocalEngine` share `Driver` (setup, `deadline`, `handle`, `turn`, idle collection); `Engine` and the
   shared tokio runtime are `cfg(not(target_arch = "wasm32"))`.
+  On the web, `pump()` flushes the deferred DOM batch after the engine returns its deadline. Applying that batch can
+  re-enter the app and queue JS ops after the engine's turn, so `nsh-platform-web` pumps again (bounded like the
+  engine's rounds) while `LocalEngine::has_pending_ops()` reports ops nothing has taken instead of leaving them for the
+  next timer or idle-GC wake.
 - **No clock.** `std::time::Instant::now` panics on `wasm32-unknown-unknown`. Shared code uses
   `nsh_core::time::Instant` (std's elsewhere; `performance.now()` through the `nsh.now_ms` import there) and
   `nsh_core::time::unix_ms`. Rust components' `cx.timer()` returns `nsh_core::time::Sleep` there, whose wakers the
@@ -660,7 +691,8 @@ on the native backends, which draw inside a view's bounds (a CSS border-box is n
 children still show. Native animation items stay in Rust (`src/animation.rs`); bound properties are applied after each
 batch and each `requestAnimationFrame` tick (or a frame a deadline runs without one: "Animation" below).
 
-Shader views (`["sh", id, layer]`) draw with one WebGL 2 context (`docs/dev/shaders.md`, "The web"); effects and
+Shader views (`["sh", id, layer]`) draw with one WebGL 2 context (`docs/dev/shaders.md`, "The web").
+When only constants change, `["sh", id, word, bits, ...]` patches their 32-bit words in place. Effects and
 transitions (`["sht"]`, `["shi"]`, `["shn"]`) take pictures of the DOM with a 2D canvas (`paintTree`), and pages and
 dialogs come and go through their shaders on an overlay (`shaderNav`): `docs/dev/shaders.md`, "On the web".
 
@@ -682,7 +714,7 @@ measured against it frame by frame (`requestAnimationFrame` samplers of computed
   frame nothing however many views hold them.
 - **Without frames** (a hidden tab, and often an iframe out of view: browsers run no `requestAnimationFrame` there),
   what an animation ends still happens on time, as on macOS (`Surface::keep_deadline`). After each call into the
-  engine that asked for a frame, `Player.keepDeadline` asks `nsh_deadline` when the graph next has an animation that
+  engine that asked for a frame, `Player.keepDeadline` asks `nsh_deadline` (through `Player.call`, so a query reached from inside another engine call waits for it) when the graph next has an animation that
   ends by itself to end (`Animator::deadline`'s, in ms on `nsh_frame`'s clock) and keeps one timer at that time plus
   `LATE_MS` (50 ms); if no animation frame ran since it came due, the timer runs `nsh_frame` at the current time,
   which ends what ended (its `finished` reaches the app) and gives the next deadline. While frames come it does
@@ -716,10 +748,11 @@ measured against it frame by frame (`requestAnimationFrame` samplers of computed
   `sharedElement` restacks or `sharedBounds` reparenting) use atomic `moveBefore` when available so iframes do not
   reload and focus, scroll offsets, and animations remain intact; without `moveBefore`, a same-parent restack preserves
   focus first and otherwise moves non-focused, non-iframe siblings around an iframe-bearing view.
-- **Pages** push and pop as on Linux: a slide of 300 ms with the page under it moving by 30 % of the width, a
-  200 ms fade for `animation: "fade"` (and for every page with reduced motion), nothing for `"none"`, easing out
-  cubically (`cubic-bezier(.333,1,.667,1)` is exactly 1 − (1 − t)³). Pages a batch removes stay until the stack is
-  reconciled after it (`reconcileStacks`): the top one slides out when the app popped it. A back whose `popstate`
+- **Pages** push and pop as on Linux: for `animation: "slide"`, and by default on phones and tablets, a slide of
+  300 ms with the page under it moving by 30 % of the width (with reduced motion the fade), a 200 ms fade for
+  `"fade"`, nothing for `"none"` and by default in the desktop idiom (`screenMotion`), easing out cubically
+  (`cubic-bezier(.333,1,.667,1)` is exactly 1 − (1 − t)³). Pages a batch removes stay until the stack is
+  reconciled after it (`reconcileStacks`): the top one leaves with its motion when the app popped it. A back whose `popstate`
   says the browser showed its own motion (`hasUAVisualTransition`: iOS Safari's edge swipe) takes the page away at
   once (`browserMoved`), since a slide of the player's would move the page under it, already in place, again. NSH
   draws no header: a
@@ -784,7 +817,16 @@ shared by the document's players (the doubled class wins over the runtime's rule
 `.nsh-v:focus`, as inline styles did). What the mounter styles itself is fixed classes in its stylesheet (scroll axes,
 snapping, fits, hidden states, the press cursor `nsh-pointer`, `nsh-inert` for `pointerEvents`), or classes it names
 the same way from the CSS it makes (`cssClass`: a blur, an image's tint and mask, the latter over the
-view's own background with a tripled class). A second hash of each text in Rust tells two texts with the same name
+view's own background with a tripled class). A view whose style's opacity is 0, with no animated opacity and no pointer events, is also
+marked `nsh-asleep` once its opacity transition has finished (the browser's own end of it, which a clock that holds the
+page's animations holds too; `updateAsleep`, `sleepAfterFade`). The class clips the view away and gives it
+`content-visibility: auto`, so Chromium skips its content's style, layout and paint. Firefox and WebKit do not count
+the clip and draw as before. `auto`, not `hidden`: nothing inside `hidden` can take or keep the focus. Only the view
+has it, as Chromium checks each such element against the viewport every frame, and a scroll view does not sleep, as
+Chromium would report its offset as 0. Scroll views in it lose their `reading-flow` until it wakes (`nsh-reading`):
+Chrome crashes on one in content it skips (`pitfalls.md`, "Web, browsers"). The browser takes in styles
+changed meanwhile only as the view wakes, so `endOldTransitions` ends the transitions they start, except those of
+the batch that wakes it. A second hash of each text in Rust tells two texts with the same name
 apart: the later one then gets a view's own rule.
 
 `borderCurve: "continuous"` is a tripled class of `border-radius` and `corner-shape` that `nsh.js` makes from the
@@ -904,6 +946,9 @@ browsers' touches into what phones report:
   presses hears them, after the focus the press gives, and no view around it does, as on Linux and Windows
   (`pointerDown`, `pressOut`). A tap's press waits for that focus only while the browser's mouse events of the tap
   last (`awaitFieldFocus`).
+- **Consecutive presses** (`PressEvent.clickCount`): a mouse and a pen count by time and place as they go down
+  (`clickCount`, 500 ms and 5 px), a finger by its finished taps on one view (`tapCount`, 500 ms and 24 px), with the
+  rules of `nsh_core::input::TapCounter`: a scroll, a long press, a cancelled press or a second finger starts again.
 - **Clicks with no pointer** (`element.click()`, a `click` a script makes: `detail` 0) press the view they land on as
   Return does, with no position (`clickPress`). A pointer's click counts its clicks (`detail` 1 or more) and adds
   nothing: the pointer pressed as it went up. Return and Space on a focused control make no click: `keyDown` prevents
@@ -912,7 +957,11 @@ browsers' touches into what phones report:
 - **Scroll bars** in the desktop idiom are nsh's own, as on the desktop backends (`showBar`): the browser's are hidden
   (they would take 6 px from content the core laid out for the whole view), and a 4 px thumb in a sticky, zero-size
   `.nsh-bar` at the view's top left (it stays put as the content scrolls, in step with the compositor) shows while
-  the view scrolls or the mouse reaches its draggable thumb and fades 700 ms after.
+  the view scrolls or the mouse reaches its draggable thumb and fades 700 ms after.   The thumb runs along the part of the view the scroll views and clips around it leave in sight, so a horizontal
+  scroll view taller than the vertical one it is in (an `Editor`'s lines) keeps its bar at the bottom of the
+  viewport; unnested views skip ancestor layout reads (`_clips` tracked on style/create), and nested updates walk
+  only live scroll views (`scrolls`) with reads batched before writes. A built-in bar is translated to that same
+  visible part.
   Hovering content leaves its visibility and fade timer unchanged. Views along one axis with `scrollbar`, and
   horizontal ones always, have one. A mouse press within 12 px of the edge on the thumb, faded or not, drags it
   (`grabBar`: `onScrollDragStart` / `EndDrag`, snapping off while it is held, a snapping view then settles on the
@@ -1071,8 +1120,12 @@ browsers' touches into what phones report:
   lands on their entry, the rest goes after it when it lands above (`settleStep`); the player's own steps still on
   their way are told apart. A page that intercepts its own cross-document navigation keeps them waiting until the next
   press. Without the Navigation API the steps go at once.
+  A modal still mounted only for its component's own exit motion (a `Sheet` sliding out) has no entry any more, as a
+  dismissed one: an address pushed in the turn that closes it takes its entry over, and the browser's back goes to what
+  is under it. Escape stays with it until it is gone.
   Entries carry the page load's id (`nshSession`): a reload keeps the earlier load's entries,
-  which going back passes over (`history.back()` again) as if the app had been left from its first page. In an
+  which going back passes over (`history.back()` again) as if the app had been left from its first page. A reload, or a
+  return to the site from another document, keeps the browser's forward history. In an
   iframe (the website's demos) the app pushes nothing: each entry would be one of the embedding page's history.
   Only shown stacks count, for the entries and for what going back acts on (`stackShown`: in the tree, visible, and
   laid out with a size, since `display: none`, a tab not selected, is laid out by the core at zero size, which
@@ -1104,7 +1157,9 @@ browsers' touches into what phones report:
   the app's first, in a new session, so this load's later entries count as earlier ones), come as `open` with the
   entry's address; an app that shows nothing for a forward goes back where it
   was (`syncHistory`). A back the app refused (`popOnBack={false}`, `onBackPress`) sends nothing: the entries come
-  again, and when no page went the top one gets the address it showed (`shownUrl`). `page` events are checked as
+  again, and when no page went the top one gets the address it showed (`shownUrl`). A page or dialog that is only asked
+  (`backRefused`) and is still there after its answer gets them in the `popstate` itself, so a pop the app makes a task
+  later goes back over them. `page` events are checked as
   `http(s)` URLs (`check_page_url`) instead of against the app's schemes, and every address the app sets by
   `check_address` (length, no whitespace), where it calls.
 - **Address moves the app did not make** (`UrlScheme.on("change")`): each entry's state also has its place among this

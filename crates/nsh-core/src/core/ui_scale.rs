@@ -327,8 +327,7 @@ fn effects(e: &Effects, s: f32) -> Effects {
         *f = filter(*f, s);
     }
     if let Some(clip) = e.clip_path.as_mut() {
-        clip.offsets = edges(clip.offsets, s);
-        clip.radii = clip.radii.map(|r| *r * s);
+        *clip = clip.scaled(s);
     }
     e
 }
@@ -336,7 +335,8 @@ fn effects(e: &Effects, s: f32) -> Effects {
 fn view_style(style: &mut ViewStyle, s: f32, ratio: f32) {
     style.border_radius *= s;
     style.corner_radius = style.corner_radius.map(|r| r.map(|r| r * s));
-    style.borders.widths = style.borders.widths.map(|w| line(*w, s, ratio));
+    // Already snapped in app points at the effective pixel ratio.
+    style.borders.widths = style.borders.widths.map(|w| *w * s);
     style.transform = transform(&style.transform, s);
     style.elevation *= s;
     style.transform_origin.x = definite(style.transform_origin.x, s);
@@ -411,9 +411,31 @@ fn screen_config(config: &mut ScreenConfig, s: f32) {
     config.header_height *= s;
 }
 
+fn view_props(props: &mut crate::props::ViewProps, s: f32, ratio: f32) {
+    props.hit_slop = edges(props.hit_slop, s);
+    if let Some(anchor) = &mut props.overlay_anchor {
+        // Root coordinates, rounded on device pixels like `MountItem::Frame` so
+        // the gap between the overlay and its anchor stays in whole pixels.
+        anchor.bounds = frame(anchor.bounds, s, ratio);
+    }
+    if let Some(ripple) = &mut props.ripple {
+        ripple.radius = ripple.radius.map(|r| r * s);
+    }
+    if let Some(pan) = &mut props.pan_activation {
+        pan.active_offset_x = pan.active_offset_x.map(|v| v * s);
+        pan.active_offset_y = pan.active_offset_y.map(|v| v * s);
+        pan.fail_offset_x = pan.fail_offset_x.map(|v| v * s);
+        pan.fail_offset_y = pan.fail_offset_y.map(|v| v * s);
+    }
+}
+
 fn command(command: &mut Command, s: f32) {
     match command {
         Command::ScrollTo { x, y, .. } => {
+            *x *= s;
+            *y *= s;
+        }
+        Command::ScrollBy { x, y } => {
             *x *= s;
             *y *= s;
         }
@@ -439,6 +461,7 @@ fn scale_item(item: &mut MountItem, s: f32, ratio: f32) {
     match item {
         M::Frame { frame: f, .. } => *f = frame(*f, s, ratio),
         M::Overflow { extent, .. } => *extent = extent.map(|e| e * s),
+        M::FrameContent { size, .. } => *size *= s,
         M::ViewStyle { style, .. } => view_style(style, s, ratio),
         M::Text { text, content, .. } => {
             // The layout was typeset at the scale (`UiScaled`).
@@ -456,7 +479,7 @@ fn scale_item(item: &mut MountItem, s: f32, ratio: f32) {
         }
         M::ScrollBehavior { behavior, .. } => scroll_behavior(behavior, s),
         M::Canvas { drawing, .. } => *drawing = Arc::new(scale_drawing(drawing, s)),
-        M::ViewProps { props, .. } => props.hit_slop = edges(props.hit_slop, s),
+        M::ViewProps { props, .. } => view_props(props, s, ratio),
         M::Input { config, .. } => input_config(config, s),
         M::InputContent { content, .. } => *content *= s,
         M::ScreenConfig { config, .. } => screen_config(config, s),

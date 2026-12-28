@@ -84,6 +84,7 @@ crate::static_reactive!(JsonValue: JsonValue);
 crate::static_reactive!(StatusBarSetting: StatusBarSetting, crate::StatusBarStyle);
 crate::static_reactive!(Placement: Placement);
 crate::static_reactive!(Align: Align);
+crate::static_reactive!(crate::SharedResize: crate::SharedResize);
 
 /// Sets `prop` among `props`, replacing one of its kind.
 pub(crate) fn set_in(props: &mut Vec<Prop>, prop: Prop) {
@@ -471,9 +472,21 @@ fn svg_drawing(
                 lease.replace(crate::image::Lease::none());
                 return;
             };
-            if let Some((drawing, held)) = crate::svg::drawings::now(&location) {
+            if let Some((drawing, source_key, held)) =
+                crate::svg::drawings::now_keyed(&location, &context)
+            {
                 shown.set(Some(drawing));
                 lease.replace(held);
+                if let Some(refresh) =
+                    crate::svg::drawings::revalidate(location, context, source_key)
+                {
+                    task.replace(Some(super::spawn(async move {
+                        if let Some((drawing, held)) = refresh.await {
+                            shown.set(Some(drawing));
+                            lease.replace(held);
+                        }
+                    })));
+                }
                 return;
             }
             let load = crate::svg::drawings::load(location, context);
@@ -686,6 +699,13 @@ impl ShaderView {
     /// costs the GPU about a quarter. Effects and transitions ignore it.
     pub fn render_scale(self, scale: impl IntoReactive<f32>) -> Self {
         self.bind_prop(scale, Prop::ShaderRenderScale)
+    }
+
+    /// Caps how often a time-driven shader redraws, in frames per second.
+    /// A nonpositive or nonfinite rate restores the display rate.
+    /// Changes to the size, uniforms and pictures still draw immediately.
+    pub fn frame_rate(self, hz: impl IntoReactive<f32>) -> Self {
+        self.bind_prop(hz, Prop::ShaderFrameRate)
     }
 
     /// A transition's value: when it changes, the transition runs (not for
@@ -1043,6 +1063,15 @@ impl NavPage {
         })
     }
 
+    /// The scope of the shared element keys on the page (TS:
+    /// `sharedScope`), as [`super::View::shared_scope`] sets it: with
+    /// `animation="shared"` its heroes grow out of the views of their keys
+    /// in that scope on the page below, and a zoom transition zooms from
+    /// the view of its key in it.
+    pub fn shared_scope(self, scope: impl IntoReactive<Option<Arc<str>>>) -> Self {
+        self.bind_prop(scope, Prop::SharedScope)
+    }
+
     /// Whether the header shows (default true).
     pub fn header_visible(self, shown: impl IntoReactive<bool>) -> Self {
         self.bind_prop(shown, |v| Prop::Screen(ScreenProp::HeaderVisible(v)))
@@ -1260,7 +1289,9 @@ impl NavPage {
         self.bind_prop(pop, |v| Prop::Screen(ScreenProp::PopOnBack(v)))
     }
 
-    /// How the screen enters and leaves.
+    /// How the screen enters and leaves (default
+    /// [`ScreenAnimation::Default`]: the system's transition on mobile, no
+    /// animation on desktop).
     pub fn animation(self, animation: impl IntoReactive<ScreenAnimation>) -> Self {
         self.bind_prop(animation, |a| Prop::Screen(ScreenProp::Animation(a)))
     }
@@ -1653,6 +1684,14 @@ impl Dialog {
     /// Swiping a sheet down closes it natively (default true).
     pub fn close_on_swipe(self, close: impl IntoReactive<bool>) -> Self {
         self.bind_prop(close, |v: bool| Prop::Modal(ModalProp::CloseOnSwipe(v)))
+    }
+
+    /// Internal (components): it is on its way out, kept mounted while its
+    /// component's own exit motion runs (`nsh-base`'s `Sheet`): the web
+    /// player keeps no history entry for it from then on.
+    #[doc(hidden)]
+    pub fn closing(self, closing: impl IntoReactive<bool>) -> Self {
+        self.bind_prop(closing, |v: bool| Prop::Modal(ModalProp::Closing(v)))
     }
 
     /// Opening it gives the keyboard focus to its first control (default

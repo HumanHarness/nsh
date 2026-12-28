@@ -22,10 +22,10 @@ use crate::{android::root, term};
 /// Where the repository is cloned from.
 const REPOSITORY: &str = "https://github.com/longbridge/nsh-compat.git";
 
-/// The revision that goes with this fork, which is at NSH v0.10.0: later ones
+/// The revision that goes with this fork, which is at NSH v0.11.1: later ones
 /// use APIs of NSH's own main. Moves with each merge of upstream, together
 /// with `ref` in `.github/workflows/compat.yml`.
-const REVISION: &str = "57061b3e951405f1b7f1e815978bedee9ef0277a";
+const REVISION: &str = "dc8ff335bcd5ebf1a764be9ec13ad5e6ccd96268";
 
 pub(crate) fn compat(record: Option<&str>) -> anyhow::Result<()> {
     let root = root();
