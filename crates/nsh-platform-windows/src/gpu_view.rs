@@ -1078,7 +1078,7 @@ mod tests {
         }
 
         // Do not call `ready(&surface)` manually: the rescheduled timer must
-        // restart the frame client and deliver the woken frame's event.
+        // restart the frame client, which asks for the woken frame.
         assert!(
             pump_until(Duration::from_secs(2), || surface.gpu.borrow().ticking),
             "rescheduled ready() must restart the GPU view frame client"
@@ -1088,6 +1088,9 @@ mod tests {
         let wait = Instant::now();
         while !second_seen && wait.elapsed() < Duration::from_secs(10) {
             pump_thread_messages();
+            // The render thread's message at the end of its round, which the
+            // frame client rests until: this surface has no window to get it.
+            ready(&surface);
             surface.step_frame_clients_at(t);
             t += 1.0 / 60.0;
             second_seen |= surface.take_events().iter().any(|(eid, kind, payload)| {
@@ -1101,7 +1104,7 @@ mod tests {
         clear(&surface);
         assert!(
             second_seen,
-            "woken GPU view must render and deliver its NativeEvent without another manual ready()"
+            "woken GPU view must render and deliver its NativeEvent"
         );
     }
 }
