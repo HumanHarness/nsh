@@ -73,7 +73,7 @@ use objc2_app_kit::{NSEvent, NSEventModifierFlags, NSEventType, NSView, NSWindow
 use objc2_core_foundation::CGSize;
 use objc2_foundation::{
     NSArray, NSNotification, NSNotificationCenter, NSObject, NSObjectProtocol, NSOperationQueue,
-    NSPoint, NSRect, NSString, NSURL,
+    NSPoint, NSRect, NSString, NSURL, NSURLErrorCancelled, NSURLErrorDomain, ns_string,
 };
 use rustc_hash::{FxHashMap, FxHashSet};
 
@@ -770,6 +770,19 @@ fn spare_web_later(key: u64) {
         WEB_SPARE_SCHEDULED.set(false);
         make_spare_web();
     });
+}
+
+/// Lets Safari's Web Inspector reach the page of `web` in development
+/// hosts only, never in packaged apps (macOS 13.3 on; earlier systems have
+/// no switch and keep WebKit's default, off).
+fn set_inspectable(web: &AnyObject) {
+    // SAFETY: WebKit's documented API, sent only where it exists.
+    unsafe {
+        let responds: bool = msg_send![web, respondsToSelector: objc2::sel!(setInspectable:)];
+        if responds {
+            let _: () = msg_send![web, setInspectable: Bool::new(cfg!(feature = "dev"))];
+        }
+    }
 }
 
 /// Makes a spare `WKWebView` ([`SpareWeb`]) unless there is one.
@@ -2453,7 +2466,7 @@ impl WebHandler {
         // for the navigation we deliberately converted into a download.
         let (domain, code): (Retained<NSString>, isize) =
             unsafe { (msg_send![err, domain], msg_send![err, code]) };
-        if downloading && domain.to_string() == "WebKitErrorDomain" && code == 102 {
+        if ignore_navigation_error(&domain, code, downloading) {
             return;
         }
         // SAFETY: `localizedDescription` of an NSError.
@@ -2469,6 +2482,14 @@ impl WebHandler {
 /// The identity of a native object (a download, a navigation) in a map.
 fn download_key(download: &AnyObject) -> usize {
     download as *const AnyObject as usize
+}
+
+/// Whether a WebKit navigation error is a benign cancellation or download
+/// handoff that should not surface as `onError`.
+fn ignore_navigation_error(domain: &NSString, code: isize, downloading: bool) -> bool {
+    // SAFETY: Foundation exports NSURLErrorDomain as an immutable NSString.
+    (code == NSURLErrorCancelled && domain.isEqualToString(unsafe { NSURLErrorDomain }))
+        || (downloading && code == 102 && domain.isEqualToString(ns_string!("WebKitErrorDomain")))
 }
 
 /// `{ url, title, loading, canGoBack, canGoForward }` of a WKWebView.
@@ -2747,6 +2768,7 @@ impl WebHost {
             crate::surface::quiet(|| fill(&view, as_view(&spare.web)));
         }
         self.config = Some(spare.config);
+        set_inspectable(&spare.web);
         self.web = Some(spare.web);
         self.sync_background();
         self.handler.ivars().evaluations.set_web(self.web.as_ref());
@@ -2838,6 +2860,9 @@ impl WebHost {
                 Some(web)
             }
         });
+        if let Some(web) = &web {
+            set_inspectable(web);
+        }
         self.web = web;
         self.handler.ivars().evaluations.set_web(self.web.as_ref());
         self.sync_background();
@@ -3044,16 +3069,19 @@ impl Drop for WebHost {
         // and stops the page.
         unsafe {
             if let Some(web) = &self.web {
-                let _: () = msg_send![web, stopLoading];
                 let _: () = msg_send![web, setNavigationDelegate: std::ptr::null::<AnyObject>()];
                 let _: () = msg_send![web, setUIDelegate: std::ptr::null::<AnyObject>()];
             }
-            let Some(config) = &self.config else { return };
-            let content: Retained<AnyObject> = msg_send![config, userContentController];
-            let _: () = msg_send![
-                &content,
-                removeScriptMessageHandlerForName: &*NSString::from_str("nsh")
-            ];
+            if let Some(config) = &self.config {
+                let content: Retained<AnyObject> = msg_send![config, userContentController];
+                let _: () = msg_send![
+                    &content,
+                    removeScriptMessageHandlerForName: &*NSString::from_str("nsh")
+                ];
+            }
+            if let Some(web) = &self.web {
+                let _: () = msg_send![web, stopLoading];
+            }
         }
     }
 }
@@ -3563,5 +3591,34 @@ mod tests {
         assert!(components.factory(&"com.example.map".into()).is_some());
         assert!(components.factory(&"com.example.none".into()).is_none());
         assert_eq!(format!("{components:?}"), r#"{"com.example.map"}"#);
+    }
+
+    #[test]
+    fn ignores_cancelled_and_download_handoff_navigation_errors() {
+        // SAFETY: Foundation exports NSURLErrorDomain as an immutable NSString.
+        let url_domain = unsafe { NSURLErrorDomain };
+        let webkit_domain = ns_string!("WebKitErrorDomain");
+        let other_domain = ns_string!("OtherErrorDomain");
+
+        assert!(ignore_navigation_error(
+            url_domain,
+            NSURLErrorCancelled,
+            false
+        ));
+        assert!(ignore_navigation_error(
+            url_domain,
+            NSURLErrorCancelled,
+            true
+        ));
+        assert!(!ignore_navigation_error(url_domain, -1009, false));
+        assert!(!ignore_navigation_error(
+            other_domain,
+            NSURLErrorCancelled,
+            false
+        ));
+
+        assert!(ignore_navigation_error(webkit_domain, 102, true));
+        assert!(!ignore_navigation_error(webkit_domain, 102, false));
+        assert!(!ignore_navigation_error(webkit_domain, 101, true));
     }
 }

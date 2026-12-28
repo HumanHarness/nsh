@@ -232,7 +232,7 @@ panel where it was, and the app persists one layout.
 - A panel's `size` is what it wants, within its range: unsized panels share what is left (in proportion to the sizes
   when every panel has one), and when the group is too small the panels shrink (`fixed` ones aside) and come back to
   their sizes when room returns. A drag gives the panels it moved the user's sizes until the app passes a new `size`;
-  only drag ends and screen readers' steps report (`onResize`), never a resize of the group or a panel shown or
+  only drag ends, keyboard steps, screen readers' steps and double-click resets that change sizes report (`onResize`), never a resize of the group or a panel shown or
   hidden on its own (a main-axis resize of the group during an active drag ends the drag and reports its last applied
   sizes).
 - `ResizeHandle` (Rust only) is the same band on a container's edge (`HandleEdge::Leading` / `Trailing` hug it from
@@ -276,9 +276,11 @@ which keeps what the user shows. Where the room is compact one column shows, the
   its stack's first is that stack's native pop (`Dismiss`), and going back from a column's first page reports the
   column now on top (`compactColumnChange`), whose stack keeps its pages. The system's own `UISplitViewController`
   collapse is not used: it would move the stacks' controllers between navigation controllers behind the mounter's
-  back. `nsh/mobile`'s `TabBar` follows the pages the split shows as it follows a stack's in the split's place
-  (`split::bar_role`): looked for from the split's view, hidden while a page of any expanded column (or of the
-  compact stack, collapsed) has `hidesBottomBarWhenPushed`.
+  back. A split that collapses or expands while a batch is applied (its first display mode lays it out, which
+  collapses it in a compact window) moves its pages on the main queue's next turn (`SplitController::settle`): UIKit
+  does not say so again. `nsh/mobile`'s `TabBar` follows the pages the split shows as it follows a stack's in the
+  split's place (`split::bar_role`): looked for from the split's view, hidden while a page of any expanded column (or
+  of the compact stack, collapsed) has `hidesBottomBarWhenPushed`.
 - **Elsewhere**: the dock area's code (`dock::area_view`, an `AreaCx` made with events of the split's own, `resizable`
   on, and crate-private per-column `AreaBounds`), rendered in the split's own view so the slots it places in the panels
   are its own. The full layout is the sidebar in the left dock and the content and the detail splitting the center,

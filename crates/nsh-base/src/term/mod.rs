@@ -169,6 +169,7 @@ struct Term {
     owner: Owner,
     rev: Signal<u64>,
     cx: Scope<TerminalEvent>,
+    list: ElementRef,
     sink: ElementRef,
     read_only: Prop<bool>,
     pending_focus: Rc<Cell<bool>>,
@@ -319,6 +320,10 @@ impl SinkText {
 }
 
 impl Term {
+    fn screen_size(&self, emu: &dyn TerminalEmulator) -> TerminalSize {
+        emu.screen_size().or(self.size.get()).unwrap_or_default()
+    }
+
     fn focus(&self) {
         if !self.read_only.get_untracked() {
             self.pending_focus.set(true);
@@ -344,10 +349,17 @@ impl Term {
         self.sink.blur();
     }
 
+    fn scroll_to_end(&self) {
+        self.list.scroll_to_end(false);
+    }
+
     // A read-only view still answers the program's queries through send().
     fn typed(&self, data: &str) {
         if !self.read_only.get_untracked() {
             self.input_rev.update(|r| *r += 1);
+            if !data.is_empty() {
+                self.scroll_to_end();
+            }
             self.send(data);
         }
     }
@@ -449,6 +461,9 @@ impl Term {
         // Sent as it changes, the program echoes it: not drawn as well.
         self.composition
             .set((c.composing && !live).then(|| c.text.clone()));
+        if !self.read_only.get_untracked() && c.composing && !c.text.is_empty() {
+            self.scroll_to_end();
+        }
         let typed = {
             let mut sink = self.sink_text.borrow_mut();
             sink.live = live;
@@ -607,6 +622,7 @@ pub fn Terminal(props: TerminalProps, cx: Scope<TerminalEvent>) -> impl IntoElem
         owner: Owner::current(),
         rev: signal(0),
         cx,
+        list: element_ref(),
         sink: element_ref(),
         read_only: props.read_only,
         pending_focus: Rc::default(),
@@ -624,8 +640,10 @@ pub fn Terminal(props: TerminalProps, cx: Scope<TerminalEvent>) -> impl IntoElem
         effect(move || {
             if term.read_only.get() {
                 term.blur();
-                term.focused.set(false);
-                term.composition.set(None);
+                untracked(|| {
+                    term.focused.set(false);
+                    term.composition.set(None);
+                });
                 *term.sink_text.borrow_mut() = SinkText::default();
             }
         });
@@ -655,6 +673,7 @@ pub fn Terminal(props: TerminalProps, cx: Scope<TerminalEvent>) -> impl IntoElem
     let rows = list(count, move |at| {
         row(row_term.clone(), props, font, cell_width, lh, at)
     })
+    .element_ref(&term.list)
     .alignment(ListAlignment::Bottom)
     .estimated_item_size(lh.get_untracked());
 
@@ -724,7 +743,7 @@ fn row(
             let emu = term.emu.borrow();
             let first_screen = emu
                 .line_count()
-                .checked_sub(term.size.get().unwrap_or_default().rows as usize)?;
+                .checked_sub(term.screen_size(emu.as_ref()).rows as usize)?;
             let at_cursor = emu.cursor_position();
             (at.index() == first_screen + at_cursor.row as usize).then_some(at_cursor.col)
         })
@@ -745,7 +764,7 @@ fn row(
         }
         term.rev.get();
         let emu = term.emu.borrow();
-        let rows = term.size.get().unwrap_or_default().rows;
+        let rows = term.screen_size(emu.as_ref()).rows;
         let first_screen = emu.line_count().checked_sub(rows as usize)?;
         let cursor = emu.cursor()?;
         (at.index() == first_screen + cursor.row as usize).then_some(cursor)
@@ -834,7 +853,7 @@ fn cursor_view(
 ) -> impl IntoElement {
     let blink_on = signal(true);
     effect(move || {
-        blink_on.set(true);
+        untracked(|| blink_on.set(true));
         if !focused.get() || !props.cursor_blink.get() || reduce_motion() || cursor.get().is_none()
         {
             return;
@@ -965,7 +984,7 @@ fn segments(line: &TerminalLine, cell: f32, mut advance: impl FnMut(&str) -> f32
     out.into_iter().map(|(_, _, segment)| segment).collect()
 }
 
-thread_local! {
+nsh_core::pooled_thread_local! {
     /// Graphemes' advances by font, as the platform's text engine measures
     /// them.
     static ADVANCES: RefCell<HashMap<(String, String), f32>> = RefCell::new(HashMap::new());
@@ -1153,10 +1172,11 @@ fn sink(
         let term = term.clone();
         computed(move || {
             term.rev.get();
-            let at = term.emu.borrow().cursor_position();
+            let emu = term.emu.borrow();
+            let at = emu.cursor_position();
             let frame = term.rows_frame.get();
             let lh = lh.get();
-            let rows = term.size.get().unwrap_or_default().rows as f32;
+            let rows = term.screen_size(emu.as_ref()).rows as f32;
             let above = (frame.size.height - lh * rows).max(Points(0.0));
             point(
                 frame.origin.x + cell_width.get() * at.col as f32,

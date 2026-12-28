@@ -318,7 +318,7 @@ export function Posts() {
 - States: `"unresolved"`, `"pending"`, `"ready"`, `"refreshing"`, `"errored"`.
 - `refetch` and `mutate(value)` are bound, so `onRefresh={posts.refetch}` works. `mutate` is an optimistic write.
 - `resource(fetcher)` with no source loads once. `{ initialValue }` removes `undefined` from the type.
-- `computed(async ({ signal }) => ...)` is the same resource with the source taken from what it reads before the first `await`. Use it when the source is several signals; use `resource(source, fetcher)` when you want the source explicit. Must be an `async` function: a plain function returning a promise stays a memo.
+- `computed(async ({ signal }) => ...)` is the same resource with the source taken from what it reads before the first `await`. Use it when the source is several signals; use `resource(source, fetcher)` when you want the source explicit. Must be an `async` function: a plain function returning a promise stays a memo. With the value's type given, type the info too: `computed<User>(async (info: ResourceInfo) => ...)`.
 - `<Loading fallback={...}>` shows the fallback until every resource under it finished its first load, then keeps the content on refetch. Pair it with `<ErrorBoundary>` instead of hand-written `If` spinners for first loads.
 
 A hand-written async handler must guard itself: check a token after each `await`. One that throws with nobody awaiting logs `unhandled rejection`.
@@ -631,7 +631,7 @@ async function confirmDelete(title: string) {
 - `Dialog` keeps closing if the user closes it, whatever `open` says: keep `open` in sync in `onOpenChange`.
 - `closeOnEscape`, `closeOnBackdropPress`, `closeOnSwipe`, `closeOnPressOutside` decide dismissal up front.
 - `Sheet` takes `open`, `onOpenChange`, `side` and `popupClass`. `Popover` and `Menu` take `trigger` and `popupClass`.
-- `const { action } = await AlertDialog.show({ title, actions: [{ id: "delete", label: "Delete", role: "destructive" }] })` resolves the chosen `id`, or `null` when closed without one. An alert with `input: { defaultValue, placeholder, selectTextOnFocus, required }` shows the system's text field (iOS, Android, macOS, web) and resolves its text as `value`.
+- `const { action } = await AlertDialog.show({ title, actions: [{ id: "delete", label: "Delete", role: "destructive" }] })` resolves the chosen `id`, or `null` when closed without one. An alert with `input: { defaultValue, placeholder, selectTextOnFocus, required }` shows a text field (iOS, Android, macOS, Windows, web) and resolves its text as `value`.
 - `Menu` holds `MenuItem`s, each with `onSelect`, `MenuSeparator`s and `Submenu`s. A group under one row (Language,
   Appearance) is a `<Submenu trigger={row with a trailing chevron} back={row leading back}>`: it cascades beside its
   row on the desktops and takes the menu's place in a phone's sheet. Never expand nested items in place inside a menu

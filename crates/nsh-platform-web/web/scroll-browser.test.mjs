@@ -86,7 +86,7 @@ test('a scroll view\'s content takes the reading order it has on screen', { skip
           }
           if (page) player.apply([['vp',1,{pointerEvents:'auto',hitSlop:[0,0,0,0],role:'none',screenOrder:'vertical'}]]);
           player.apply(rows.flatMap(([id,row])=>[['i',1,id,null],['f',id,...frame(row)]]));
-          if (list.style.readingFlow!=='source-order') throw Error('reading flow: '+list.style.readingFlow);
+          if (getComputedStyle(list).readingFlow!=='source-order') throw Error('reading flow: '+getComputedStyle(list).readingFlow);
           if (!page) player.apply([['sticky',1,[[8,120,400]]]]);
           player.apply([['f',4,...frame(5)]]);
           const order=[...list.children].filter(c=>c._id!==undefined||c._list)
@@ -162,7 +162,7 @@ test('a drawn scroll bar\'s thumb leaves no overflow once its view shrinks', { s
   try {
     const source = await readFile(new URL('./nsh.js', import.meta.url), 'utf8');
     const module = 'data:text/javascript;base64,' + Buffer.from(source + '\nexport { Player, KEYFRAMES };').toString('base64');
-    await writeFile(join(dir, 'index.html'), `<!doctype html><style>body { margin:0; }</style>
+    await writeFile(join(dir, 'index.html'), `<!doctype html><style>html, body { margin:0; height:100%; }</style>
     <script type="module">
       import { Player, KEYFRAMES } from '${module}';
       try {

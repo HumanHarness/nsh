@@ -1,8 +1,8 @@
 ---
 title: Forms and the keyboard
 description: Text input with the input element - controlled and uncontrolled values, keyboard types, the return key, focus, selection, growing multiline inputs - and keeping content clear of the software keyboard.
-order: 42
-group: ui
+order: 50
+group: interaction
 demo: guide-forms
 ---
 
@@ -577,6 +577,10 @@ The event then comes before anything is inserted, so the app can allow the paste
 ref's `insertText` (Rust `insert_text`) puts the text it allows in place of the selection as the user's edit:
 `maxLength` and the line rules apply, `onChange` reports it, and on Linux, Windows and the web it is one step of the input's
 undo history, so Ctrl+Z takes it out again. A new `value` replaces the text instead.
+
+On macOS, an input that lost the focus takes the text too, over the selection it had, and stays unfocused. A menu or a
+button can therefore insert into the field the user was editing. A single-line input keeps an undo history only while
+it has the focus, so an insertion made without it cannot be undone there.
 
 `insertText` inserts text on iOS, macOS, Linux, Windows, Android, the web and in headless tests (`nsh test`); on
 GPUI it does nothing yet and logs a warning, so use it on supported targets. Use it with

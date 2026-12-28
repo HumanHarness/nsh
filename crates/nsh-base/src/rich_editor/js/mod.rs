@@ -48,7 +48,7 @@ use self::{
 };
 use super::{
     commands::CommandRegistry,
-    extensions::{ExtensionManager, history, starter},
+    extensions::{ExtensionManager, clear_document::replace_document, history, starter},
     formats::{DocFormat, MarkdownFormat, MarkdownNames, PlainTextFormat, doc_to_html},
     model::{Node, Schema, SchemaSpec},
     state::{EditorState, EditorStateConfig, PluginKey, Selection, Transaction, TransactionOrigin},
@@ -77,7 +77,7 @@ fn rect_json(b: &nsh_core::prelude::Bounds<nsh_core::prelude::Points>) -> JsonVa
 // `Send + Sync`: they hold a key into this thread's table; only the
 // thread that made one reaches its function, and dropping the last handle
 // there releases it.
-thread_local! {
+nsh_core::pooled_thread_local! {
     static EVENT_HOOKS: std::cell::RefCell<std::collections::HashMap<u64, Callback<JsonValue>>> =
         std::cell::RefCell::default();
 }
@@ -700,11 +700,19 @@ impl RichEditorSession {
 
     /// The caret's box `{ x, y, width, height }` at `pos`, in points of
     /// the content box of the view showing the editor (its scrolling
-    /// included), or `null` when none does. Throws a `RangeError` for a
+    /// included), or `null` when none does. Where `pos` falls on a soft
+    /// line break, a `side` below zero gives the end of the line before
+    /// and zero or more (the default) the start of the line after, as
+    /// ProseMirror's `coordsAtPos(pos, side)`. Throws a `RangeError` for a
     /// position outside the document.
-    pub(crate) fn coords_at_pos(&self, pos: usize) -> Result<Option<JsonValue>, JsError> {
+    pub(crate) fn coords_at_pos(
+        &self,
+        pos: usize,
+        side: Option<f64>,
+    ) -> Result<Option<JsonValue>, JsError> {
         self.check_pos("coordsAtPos", pos)?;
-        Ok(self.session.coords_at_pos(pos).map(|b| rect_json(&b)))
+        let side = if side.unwrap_or(1.0) < 0.0 { -1 } else { 1 };
+        Ok(self.session.coords_at_pos(pos, side).map(|b| rect_json(&b)))
     }
 
     /// The document position at `{ x, y }` (points of the content box of
@@ -915,8 +923,7 @@ impl RichEditorSession {
         let doc = doc_of(&schema, &content, format)?;
         let state = session.state();
         let mut tr = state.tr();
-        tr.replace_with(0, state.doc().content().size(), doc.content().clone())
-            .map_err(|e| e.to_string())?;
+        replace_document(&mut tr, &doc).map_err(|e| e.to_string())?;
         tr.set_selection(Selection::at_start(tr.doc()));
         tr.set_origin(TransactionOrigin::Api);
         let _guard = CallGuard::enter();

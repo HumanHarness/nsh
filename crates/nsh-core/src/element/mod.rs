@@ -113,18 +113,21 @@ pub use self::host::{modal, screen, stack};
 #[cfg(test)]
 pub(crate) use self::system::{listener_task, started_task};
 #[doc(hidden)]
-pub use self::tokens::resolve_color_vars;
+pub use self::tokens::{
+    MAX_EXPR_DEPTH, NumberKind, TokenNumber, find_var_open, parse_var_call, resolve_color_vars,
+    resolve_number_vars,
+};
 #[allow(deprecated)]
 pub(crate) use self::{
     ambient::act,
     animated::LiveNode,
     back::BackListener,
     builder::{ElKind, JsText, PlaceFn},
-    component::{AnyInstance, caught, panic_message},
+    component::{Above, AnyInstance, caught, panic_message},
     system::take_listens,
     task::{
         Action, AfterAnswer, AnswerSlot, AudioAction, ClipboardRead, Executor, FileAnswer,
-        NotificationAction,
+        MediaSessionRequest, NotificationAction,
     },
 };
 pub use self::{

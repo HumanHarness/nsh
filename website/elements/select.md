@@ -10,8 +10,10 @@ demo: el-select
 A select chooses one value from a list of items: a setting, a filter, a country, a time zone. The app's trigger
 opens the list, presented as each device expects:
 
-- On the desktops and in desktop browsers, a popup as wide as the trigger (the app's `popupStyle` / `popupClass`
-  width sets another, as `gpui-component`'s `menu_width`) and as tall as its rows up to the room on the screen. On
+- On the desktops and in desktop browsers, a popup at least as wide as the trigger and as wide as the item with the
+  longest title, up to the room on the screen, and as tall as its rows up to that room. A width in `popupClass` /
+  `popupStyle` changes it: `max-w-*` caps how far it grows past the trigger, `w-0` keeps it as wide as the trigger,
+  and `min-w-0` with a width makes it narrower. On
   macOS it opens with the selected row laid over the trigger, so the chosen title stays where it was, as the
   system's pop-up buttons do (shadcn/ui's `item-aligned` position); with nothing selected it opens below the
   trigger. On Windows, Linux and in browsers it opens below the trigger, as their drop-down lists do; `cover` chooses
@@ -148,13 +150,14 @@ fn fruit_select() -> impl IntoElement {
 
 `Select` comes from [`nsh/base`](../modules/nsh-base.md), the `nsh-base` crate in Rust. In Rust, `select()` makes one
 with a setter per prop (`.items(..)`, `.value(..)`, `.item_style(..)`) and a listener per event (`.on_change(..)`);
-`SelectItem::new(value, title)` makes an item, with `.disabled(..)` and `.group(..)`.
+`SelectItem::new(value, title)` makes an item, with `.keywords(..)`, `.disabled(..)` and `.group(..)`.
 
 ## Items
 
 `items` is the list as data: each item has a `value` (unique among the items: what choosing it sets), a `title` (what
-its row shows, what search and typeahead match and what screen readers say), and optionally `disabled` and a `group`.
-Adjacent items of one `group` form a section under a header with that title:
+its row shows, what search and typeahead match and what screen readers say), and optionally `keywords` (more words
+search matches, such as synonyms or an English name beside a translated title), `disabled` and a `group`. Adjacent items
+of one `group` form a section under a header with that title:
 
 ```tsx
 <Select
@@ -230,9 +233,9 @@ appears and goes at once; the sheet of touch screens slides in and out on its ow
 
 ## Search
 
-`searchable` puts a search field above the items: typing filters them by title, ignoring case, and a section with no
-match goes with its header. The highlight moves to the first match, the keys keep moving it while the field has the
-keyboard, and Return chooses it. `empty` is what the list shows while nothing matches:
+`searchable` puts a search field above the items: typing filters them by title and `keywords`, ignoring case, and a
+section with no match goes with its header. The highlight moves to the first match, the keys keep moving it while the
+field has the keyboard, and Return chooses it. `empty` is what the list shows while nothing matches:
 
 ```tsx
 <Select
@@ -321,7 +324,7 @@ choice draws nothing again. `renderGroup` draws a section's header the same way:
 | `open` | `.open(..)` | `boolean` | none | Open, owned by the app. |
 | `defaultOpen` | `.default_open(..)` | `boolean` | `false` | Open at first, without `open`. |
 | `placeholder` | `.placeholder(..)` | `string` | none | What the trigger says while no item is chosen: shown by a terminal's trigger without `trigger`, and heard by screen readers as its value. |
-| `searchable` | `.searchable(..)` | `boolean` | `false` | A search field above the items filters them by title. |
+| `searchable` | `.searchable(..)` | `boolean` | `false` | A search field above the items filters them by title and `keywords`. |
 | `searchPlaceholder` | `.search_placeholder(..)` | `string` | none | The search field's placeholder. |
 | `searchAccessibilityLabel` | `.search_accessibility_label(..)` | `string` | none | What screen readers call the search field: what it searches. |
 | `searchTestID` | `.search_test_id(..)` | `string` | none | The id UI tests find the search field by (`id:` in `nsh/test`), as `testID` names the select's own view. |
@@ -364,6 +367,7 @@ choice draws nothing again. `renderGroup` draws a section's header the same way:
 | `onOpenChange` | `.on_open_change(\|e\| ..)` | The list opened or closed, with why. Set `open` to follow it. |
 | `onOpen` | `.on_open(\|\| ..)` | The list is shown; as a sheet, once it came in. |
 | `onClose` | `.on_close(\|\| ..)` | The list is gone; as a sheet, once it went. Also when the app closed it. |
+| `onPosition` | `.on_position(\|e\| ..)` | As a popup: the popup was placed: `placement` (the side it went on), `bounds` (its frame), `available` (the room on that side). |
 | `onCancel` | `.on_cancel(\|\| ..)` | The user closed the list without choosing (Escape or back, a press outside or on the backdrop). |
 
 They come in this order: `onChange` for a choice, or `onCancel` for a close without one, then `onOpenChange`, then
@@ -375,7 +379,7 @@ They come in this order: `onChange` for a choice, or `onCancel` for a close with
 
 | Type | Members | Description |
 |---|---|---|
-| `SelectItem` | `value: string`, `title: string`, `disabled?: boolean`, `group?: string` | An item of `items`. |
+| `SelectItem` | `value: string`, `title: string`, `keywords?: string[]`, `disabled?: boolean`, `group?: string` | An item of `items`. |
 | `SelectEntry` | `value`, `title`, `disabled`, `group?` (the item's), `index: number` | What `renderItem` gets: the item and its index among the `items`, never its state (the row's `focus:`, `selected:` and `disabled:`). |
 | `SelectGroup` | `title: string` | What `renderGroup` gets: the section's `group`. |
 
@@ -431,7 +435,7 @@ shortcuts rather than opening the list again. The pointer highlights the row it 
 
 | | Desktops and desktop browsers | Phones and tablets |
 | --- | --- | --- |
-| The list | a popup over the trigger with the selected row on it on macOS (below it while none is), below the trigger on Windows, Linux and in browsers (`cover` chooses), as wide as the trigger unless `popupStyle` sets a width, as tall as its rows up to the room on the screen | a sheet at the bottom over a backdrop, as tall as its rows up to the status bar |
+| The list | a popup over the trigger with the selected row on it on macOS (below it while none is), below the trigger on Windows, Linux and in browsers (`cover` chooses), at least as wide as the trigger and as wide as the item with the longest title unless `popupStyle` / `popupClass` sets a width, as tall as its rows up to the room on the screen | a sheet at the bottom over a backdrop, as tall as its rows up to the status bar |
 | Closing it | a choice, Escape, a press outside (which goes on to what is under the pointer) | a choice, the backdrop, the Android back button |
 | Search | the field takes the keyboard as the list opens | the keyboard comes up when the field is pressed |
 | A choice | the press going down chooses, so the search field keeps the keyboard | a tap |

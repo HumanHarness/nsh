@@ -260,9 +260,10 @@ mod tests {
                     late += i32::from(held_up);
                     if !held_up {
                         wrong += i32::from(next != shown);
-                        uneven += i32::from(
-                            last.is_some_and(|(before, told)| next - told != (n - before) * PERIOD),
-                        );
+                        uneven +=
+                            i32::from(last.is_some_and(|(before, told)| {
+                                next - told != (n - before) * PERIOD
+                            }));
                         last = Some((n, next));
                     }
                 }

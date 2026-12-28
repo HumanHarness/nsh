@@ -35,7 +35,7 @@
   its content by default as the platforms' text views do, beside `direction`, the layout's), `textAlignVertical` (where
   text shorter than its `<Text>` box sits); value forms past CSS's:
   `transform` lists, `translate` / `scale` pairs, shadows' layers (`{ x, y, blur, spread, color, inset }`),
-  `pointerEvents`' `box-none` / `box-only` (React Native's, for the view alone), `textOverflow`'s `ellipsis-start` /
+  `pointerEvents`' `box-none` (class `pointer-events-box-none`) / `box-only` (React Native's, for the view alone), `textOverflow`'s `ellipsis-start` /
   `ellipsis-middle` (where a clamped text is cut), `textAlign`'s `auto` (React Native's: the text's natural side, by its
   direction), `transitionTimingFunction`'s `spring(stiffness, damping[, mass])` (class `ease-spring-[k,c]` /
   `ease-spring-[k,c,m]`, `Styled::ease_spring`: a transition on a spring's physics that times itself,
@@ -47,7 +47,7 @@
   `alignContent: flex-start` outside grids, minimum sizes of 0: Yoga's, which spare measuring every item's
   min-content size; `min-width: auto` written out is CSS's automatic minimum). Colors (`crates/nsh-core/src/css.rs`) are hex, `rgb()`, `hsl()`, `oklch()`, `oklab()`, names and
   `color-mix()` of any of them (CSS Color 5: `in srgb`, `srgb-linear`, `xyz`, `oklab`, `oklch` or `hsl`, hue methods
-  for the polar spaces, premultiplied alpha), packed to sRGB with clamped channels.
+  for the polar spaces, premultiplied alpha; functions nested at most `MAX_EXPR_DEPTH` deep), packed to sRGB with clamped channels.
 - **Tailwind** (`class` / `classList` on every element): JS only passes the strings; the core resolves them (how, and
   what is cached: `crates/nsh-core/src/tailwind/mod.rs`, `core/classes.rs`). The inline `style` always wins over classes; a key set to `undefined` sets nothing, so the class value (or the default) stays, while `null` sets the default.
   Later utilities win over earlier ones (components append a `class` prop, no `tailwind-merge`); variant rules apply
@@ -63,7 +63,7 @@
   `@container/name`; `Condition::container`, `deps::CONTAINER`: the nearest ancestor `@container`'s content width as last
   laid out, `Core::container_width`; `Core::containers` lists the containers with the width their subtree was
   resolved at, and `Core::sync_containers` restyles a subtree whose container's width changed after a layout, in
-  another commit round; an insert into a container restyles what it brings, `container_moved`; a width a container
+  another commit round; moving a node into, out of, or between containers restyles what it brings, `container_moved`; a width a container
   comes back to in one commit stops it, the cycle rule; resolved uncached), `portrait:` /
   `landscape:`, `ios:` / `android:` / `web:`, `terminal:`, `pointer-fine:` / `pointer-coarse:` (CSS's `pointer` media
   feature: fine on the desktops, a desktop browser and a terminal (`Environment::desktop()`), coarse on touch), `rtl:` / `ltr:`, `motion-safe:` / `motion-reduce:`, `active:` / `hover:` /
@@ -189,7 +189,7 @@
   the child's animated steps move by those five, `perspective_steps`). iOS, macOS, the web and the desktops draw it
   exactly; Android decomposes the matrix into its view properties, a camera distance about the child's own pivot. The
   `perspective()` function of a `transform` (and a `{ perspective }` step of its list) stays a step of the view's own
-  transform, as in CSS.
+  transform, as in CSS; transitions interpolate a perspective step in `1/d`, so it eases in from none.
 - **Boxes** (kept, documented in the guide): `overflow-x-hidden` / `overflow-y-hidden` clip both axes and never scroll
   (views are no scroll containers; CSS's other axis would be scrollable); `invisible` hides the subtree (`setHidden`,
   `View.INVISIBLE`; CSS's `visible` child would show); `mix-blend-*` blends with everything drawn behind (no stacking
@@ -211,6 +211,9 @@
   height accept `min-content`, `max-content` and `fit-content` (`w/h/size-min/max/fit`); min-content text measures
   each Unicode line-breaking segment with the platform text engine and caches the widest one. `flow-root` uses
   Taffy's flow-root display. Intrinsic min/max constraints remain unknown classes.
+- **Border widths** use the same whole device pixels for layout and painting. A positive width rounds down
+  to at least one device pixel at the effective pixel ratio, including UI zoom. The core keeps the declared
+  widths on the view so changing displays can resolve them again. Terminal borders use the Cell grid.
 - **`position`**: `static` uses Taffy's static positioning: it stays in flow, ignores insets and lets absolute
   descendants use the nearest positioned ancestor. The core converts containing-block offsets to native-parent
   coordinates. `fixed` retains the element's kind and uses Taffy's fixed positioning in a root-sized overlay wrapper
@@ -305,6 +308,8 @@
   components with `.inset_padding(..)` / `.inset_margin(..)`) and `env()` terms ("Environment variables") are added to the resolved padding / margin, so classes and
   styles keep their own.
 - **Effects** (styles and classes; `effects.rs`): `boxShadow` (CSS syntax, several, `inset`; also `shadow-*` / `ring-*`; a style also takes its layers, `[{ x, y, blur, spread, color, inset }]`, which `nsh-js`'s `shadow_list` writes as the same CSS, so both forms mean one thing),
+  `backgroundClip: "text"` (`Effects::background_clip_text`; the web emits CSS `background-clip: text`, GPUI skips the
+  background box and colors the glyphs with the first visible gradient stop, Windows uses only the top layer, a terminal colors each glyph with the background sampled at its Cells; Apple, Android and Linux clip every layer to the glyphs),
   `backgroundImage` (linear / radial / conic gradients and their `repeating-` forms,
   drawn over `backgroundColor` as in CSS; a repeating gradient's stops repeat with period last − first both ways
   over the whole box, a radial one's rings out to its farthest corner: Core Animation's gradient layers and Android's
@@ -332,10 +337,12 @@
   by NSH's own material (`Glass.java`, [below](#android-glass)); elsewhere the blur, so give a glass
   view a blur to fall back to), `glassTintColor` (the tint of the glass on iOS 26, macOS 26 and Android 13;
   `null` restores its native default, an explicit transparent color remains a tint, and the earlier-system blur fallback is unchanged), `maskImage` (a gradient whose alpha decides how much of the view is drawn, its backdrop
-  filter included; iOS, macOS, Android, Linux, Windows and web, the topmost layer of several. A masked `backdropFilter` blurs by its exact radius on iOS and macOS, without the material's tint (`PlainBlur` in their `visual.rs`), so layers of them stack into a progressive blur; `Gradient::lerp` transitions it stop by stop between gradients of the same kind and stop count, through the shared `transition.rs` on macOS and Linux, while iOS, Android and web still change it at once), `clipPath` (CSS's `inset()` shape only, a rounded rectangle and no arbitrary
-  path: `ClipInset` in `effects.rs` resolves it against the view's size and is what every backend clips drawing and hit
-  testing to, `HitArea::clipped` for the desktops; it transitions between two insets and changes at once to or from
-  `none`), `mixBlendMode`, `outline*`, `visibility`, `cursor`, `transition*` (CSS: property groups,
+  filter included; iOS, macOS, Android, Linux, Windows and web, the topmost layer of several. A masked `backdropFilter` blurs by its exact radius on iOS and macOS, without the material's tint (`PlainBlur` in their `visual.rs`), so layers of them stack into a progressive blur; `Gradient::lerp` transitions it stop by stop between gradients of the same kind and stop count, through the shared `transition.rs` on macOS and Linux, while iOS, Android and web still change it at once), `clipPath` (CSS's `inset()`, a rounded rectangle, and `polygon()`, both with
+  linear `calc()` lengths, which only this style takes: `ClipPath` in `effects.rs` resolves the shape against the
+  view's size and is what every backend clips drawing and hit testing to, `HitArea::clipped` for the desktops. GPUI draws a
+  polygon inside the rectangle around it (`ClipPath::bounds`), the terminal also hits by it. It transitions between two insets,
+  or two polygons with the same fill rule and number of points, and changes at once otherwise. Rust's `.clip_path(..)` takes
+  the same text, or a `ClipInset`), `mixBlendMode`, `outline*`, `visibility`, `cursor`, `transition*` (CSS: property groups,
   duration, delay, easing) and `animation*` (Tailwind's `spin` / `ping` / `pulse` / `bounce`), `display: grid` with
   `gridTemplateColumns/Rows` (line names: `grid.rs` turns them into taffy's `grid_template_*_names`, one set per
   line between components, a `repeat()` counting as one), `gridAutoFlow/Columns/Rows`, `gridColumn/Row(Start/End)` (by
@@ -391,7 +398,7 @@
   own, in classes too (`translate-*`, `rotate-*`, `scale-*` are `translate`, `rotate`, `scale`; `rotate-x-*`, `skew-*`
   the `transform`): a style's `scale` replaces a class's scale and leaves its rotation. The list keeps how many steps
   each property holds (`Pending::transform_counts`), so setting one moves the animated bindings of those after it.
-  Applied right to left like CSS; Android has no skew, `zIndex` (stable order of the native views), `boxShadow`
+  Applied right to left like CSS; Android draws skew as an animation matrix (API 29+, `Skew.java`: what maps points between a view and its parent asks `Skew.matrix`, not `getMatrix`), `zIndex` (stable order of the native views), `boxShadow`
   (CSS's, the one shadow of styles, classes and typed styles alike; `effects.rs`), `tintColor` (images), `glassTintColor` (Liquid Glass), `objectPosition` (images: where the fitted image sits, CSS's `object-position`; `images.md`), `imageRendering` (images: `auto` or `pixelated`, CSS's `image-rendering`; no Tailwind utility, as Tailwind has none; `images.md`), `android={{ elevation }}` (a prop, not a style: Android's material shadow), `macos={{ backdrop }}` (a prop, not a style: macOS's `NSVisualEffectView` material, `MacOsBackdrop` in `effects.rs`: an explicit one selects the native view with no blur needed, and wins over `glassEffect` and `backdropFilter`; `None` keeps the fallback), `windows={{ backdrop }}` (a prop, not a style: the system's blur of what is behind a transparent window on Windows 11, `WindowsBackdrop` in `effects.rs`; `docs/dev/windows.md`), `transformOrigin` (keywords / percentages / lengths; iOS conjugates the matrix around it,
   Android sets the pivot), `backfaceVisibility` (iOS `doubleSided`; Android hides the view while its rotations turn it away). `style` may be an array of styles merged left to right
   (falsy entries skipped), decoded in Rust. In one style object (an array is flattened into one, as React Native does) a
@@ -399,11 +406,12 @@
   colors per side, margin / padding sides and axes, `rowGap` / `columnGap`, `flexGrow` / `flexShrink` / `flexBasis`,
   grid start / end): a shorthand set after its longhands is recorded before them and they apply again, and a `null`
   longhand of a shorthand in the same object is dropped (unset, as in Yoga). Corner radii keep their own fields
-  (`corner_radius` over `border_radius`), start / end properties are placed after the physical ones
-  (`apply_direction`). Between layers (classes, then the inline style; a Rust component's own style, then the app's)
-  order still decides, and classes keep "later wins". `outlineStyle: "none"` hides the outline whatever the width, and
-  the `animation*` timing keys apply with or before `animationName` (`Style::pending` keeps them); `transition*` keys
-  already combine in any order (`transitionProperty` defaults to `all`). Text adds `textShadow` (CSS's `text-shadow`; several layers draw as the widest, as
+  (`corner_radius` over `border_radius`); within one style object, logical `start` / `end` properties win over
+  shorthands (`StyleKey::longhands`) and physical horizontal sides (`StylePatch::set`). Between layers (classes,
+  then the inline style; a Rust component's own style, then the app's) and within classes, declaration order
+  decides on colliding physical sides (`Pending::logical_overrides`, consumed by `apply_direction`), and classes keep
+  "later wins". `outlineStyle: "none"` hides the outline whatever the width, and the `animation*` timing keys apply with
+  or before `animationName` (`Style::pending` keeps them); `transition*` keys already combine in any order (`transitionProperty` defaults to `all`). Text adds `textShadow` (CSS's `text-shadow`; several layers draw as the widest, as
   `text-shadow-*` do),
   `fontVariant` (OpenType `smcp` / `onum` / `lnum` / `tnum` / `pnum`: CoreText feature settings, `Paint.setFontFeatureSettings`)
   and `writingDirection`.
@@ -475,9 +483,9 @@ as tall as its lines at 40 columns).
   Horizontal padding and margins are one Cell from 8pt and two from 24pt (at most one on a
   control or a box of text), and one from 4pt on a side where the box lies against its parent's border with no
   padding of the parent's there (a tree's list inside its bordered box: its rows never start or end on the line); the margins of a box of layers (all its content absolute: a chart, whose axes' labels
-  overflow it into them) are gutters of their size, whole Cells and rows, inside a bordered box too; vertical padding is a row from 24pt, none on a control or a box of text. So a bordered
+  overflow it into them) are gutters of their size, whole Cells and rows, inside a bordered box too; vertical padding is a row from 12pt, none on a control or a box of text. So a bordered
   40pt button is one row, its label and a column each side, a badge is its text, and a card keeps its border without
-  padding rows.
+  padding rows. Bottom padding from `env(safe-area-inset-bottom)` keeps the status line's row even on short Cells.
 - **Surfaces.** A filled container is a surface, at every color depth: where the terminal shows a fill as a band of
   its own color (256 colors or more and a known background) the band is its face, and elsewhere it is laid out the
   same, so the color depth never moves anything. Its fill is above 3% alpha and unlike the

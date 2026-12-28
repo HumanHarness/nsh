@@ -10,7 +10,10 @@ use std::{
     rc::Rc,
 };
 
-use nsh_core::geometry::{Bounds, Point as Pt, Points, Size, px};
+use nsh_core::{
+    element::FontWeight,
+    geometry::{Bounds, Point as Pt, Points, Size, px},
+};
 use rustc_hash::{FxHashMap, FxHashSet, FxHasher};
 
 use super::{
@@ -38,6 +41,7 @@ pub(crate) const MATCH_LIMIT: usize = 10_000;
 pub(crate) struct Font {
     pub(crate) family: nsh_core::element::SharedString,
     pub(crate) size: Points,
+    pub(crate) weight: FontWeight,
     pub(crate) line_height: Points,
 }
 
@@ -45,15 +49,16 @@ impl Font {
     /// The CSS `font` shorthand `measure_text` takes.
     pub(crate) fn css(&self) -> String {
         let families = nsh_core::css_font_families(self.family.as_str());
-        format!(
-            "{}px {}",
-            self.size.0,
-            if families.is_empty() {
-                "system-ui"
-            } else {
-                &families
-            }
-        )
+        let family = if families.is_empty() {
+            "system-ui"
+        } else {
+            &families
+        };
+        if self.weight == FontWeight::NORMAL {
+            format!("{}px {family}", self.size.0)
+        } else {
+            format!("{} {}px {family}", self.weight.0, self.size.0)
+        }
     }
 }
 
@@ -61,16 +66,17 @@ impl Font {
 /// ([`face_font`]).
 pub(crate) type MeasureFont = Rc<dyn Fn(&Font) -> Rc<dyn Fn(&str) -> Points>>;
 
-/// The font of a decoration's text (`family` and / or `size` set, the
-/// editor's `base` otherwise), as drawn: its size grown by the user's text
-/// size (`scale`) as the editor's is. A row with larger text is taller in
-/// proportion: the editor's row height times the sizes' ratio, in whole
-/// points, never less than the editor's.
+/// The font of a decoration's text (`family`, `size` and / or `weight`
+/// set, the editor's `base` otherwise), as drawn: its size grown by the
+/// user's text size (`scale`) as the editor's is. A row with larger text
+/// is taller in proportion: the editor's row height times the sizes'
+/// ratio, in whole points, never less than the editor's.
 pub(crate) fn face_font(
     base: &Font,
     scale: f32,
     family: Option<&nsh_core::element::SharedString>,
     size: Option<Points>,
+    weight: Option<FontWeight>,
 ) -> Font {
     let size = size.map_or(base.size, |size| size * scale);
     let line_height = if size > base.size && base.size.0 > 0.0 {
@@ -81,6 +87,7 @@ pub(crate) fn face_font(
     Font {
         family: family.cloned().unwrap_or_else(|| base.family.clone()),
         size,
+        weight: weight.unwrap_or(base.weight),
         line_height,
     }
 }
@@ -95,11 +102,17 @@ pub(crate) type LabelKey = (u64, u64);
 pub(crate) struct SpanFont {
     pub(crate) family: nsh_core::element::SharedString,
     pub(crate) size: Points,
+    pub(crate) weight: FontWeight,
 }
 
 /// A decoration's font size when it is one (finite, above zero).
 fn valid_size(size: Option<Points>) -> Option<Points> {
     size.filter(|s| s.0.is_finite() && s.0 > 0.0)
+}
+
+/// A decoration's font weight when it is one (100–900).
+fn valid_weight(weight: Option<FontWeight>) -> Option<FontWeight> {
+    weight.filter(|w| (100..=900).contains(&w.0))
 }
 
 /// A span of a row's text and what styles it.
@@ -186,6 +199,9 @@ impl SpanTags {
 pub(crate) struct RowContent {
     pub(crate) spans: Vec<Span>,
     pub(crate) folded: bool,
+    /// Text of the row follows that is not drawn
+    /// ([`DRAWN_CHARS`](super::display::DRAWN_CHARS)).
+    pub(crate) cut: bool,
     /// The decorations whose line styles cover the row's line.
     pub(crate) line_decorations: Vec<usize>,
     /// The row's height as the app's values are (the core grows it by the
@@ -372,7 +388,9 @@ pub(crate) struct State {
     /// copies of the document.
     pub(crate) unechoed: std::collections::VecDeque<(usize, u64)>,
     /// The app has passed a reported text back as `value` (it is
-    /// controlled): only then is a `value` in `unechoed` read as an echo.
+    /// controlled): until then, `unechoed` matches only its oldest pending
+    /// report (`front`), so a non-echoing app can still set an earlier
+    /// text.
     pub(crate) echoes: bool,
     /// `reported` is a text `onChange` reported (not the app's `value`)
     /// that the app has not passed back yet.
@@ -468,10 +486,10 @@ impl State {
     }
 
     /// The fonts the decorations set and the stretches of text in them:
-    /// at each byte, the innermost decoration's family and size (the latest
-    /// starting; of those the shortest; of equal ranges the last), each
-    /// falling back to the editor's. None in a terminal, whose text is in
-    /// its Cells.
+    /// at each byte, the innermost decoration's family, size and weight
+    /// (the latest starting; of those the shortest; of equal ranges the
+    /// last), each falling back to the editor's. None in a terminal, whose
+    /// text is in its Cells.
     fn font_runs(&self) -> (Vec<Font>, Vec<FontRun>) {
         let mut fonts: Vec<Font> = Vec::new();
         let mut runs: Vec<FontRun> = Vec::new();
@@ -484,9 +502,11 @@ impl State {
             .iter()
             .filter(|m| !m.range.is_empty())
             .filter(|m| {
-                items
-                    .get(m.item)
-                    .is_some_and(|d| d.font_family.is_some() || valid_size(d.font_size).is_some())
+                items.get(m.item).is_some_and(|d| {
+                    d.font_family.is_some()
+                        || valid_size(d.font_size).is_some()
+                        || valid_weight(d.font_weight).is_some()
+                })
             })
             .collect();
         let mut cuts: Vec<usize> = marks
@@ -523,7 +543,9 @@ impl State {
                 innermost(&|d| d.font_family.is_some()).and_then(|d| d.font_family.as_ref());
             let size = innermost(&|d| valid_size(d.font_size).is_some())
                 .and_then(|d| valid_size(d.font_size));
-            let font = face_font(&self.font, self.font_scale, family, size);
+            let weight = innermost(&|d| valid_weight(d.font_weight).is_some())
+                .and_then(|d| valid_weight(d.font_weight));
+            let font = face_font(&self.font, self.font_scale, family, size, weight);
             if font == self.font {
                 continue;
             }
@@ -608,7 +630,7 @@ impl State {
         }
         match self.buffer.last_line_span() {
             Some(span) => {
-                self.display.edited(&self.buffer, span);
+                self.display.edited(&self.buffer, span, changes);
                 if let Some(h) = &mut self.highlighter {
                     let edit = match changes {
                         [change] => {
@@ -632,7 +654,12 @@ impl State {
                 }
                 self.folds_edited(span.first, span.old_count, span.new_count);
             }
-            None => self.relayout(),
+            None => {
+                self.relayout();
+                if let Some(h) = &mut self.highlighter {
+                    h.reset(&self.buffer);
+                }
+            }
         }
         self.tag_reach.adjust(&mut self.diagnostics, changes);
         if let Some(scope) = &mut self.search_scope {
@@ -645,8 +672,8 @@ impl State {
         self.sync_labels();
     }
 
-    /// Lays everything out and highlights again (a new text, font or
-    /// language).
+    /// Lays everything out again (a new text, font or tab size). The
+    /// highlighting stays: it follows the text, not its layout.
     pub(crate) fn relayout(&mut self) {
         // The folds past the text's lines (a new text) go.
         let lines = self.buffer.line_count();
@@ -668,9 +695,6 @@ impl State {
         self.label_widths.clear();
         self.labels_dirty = true;
         self.sync_labels();
-        if let Some(h) = &mut self.highlighter {
-            h.reset(&self.buffer);
-        }
         self.fold_candidates = None;
     }
 
@@ -709,6 +733,26 @@ impl State {
                 None => self.matches.extend_from_slice(found),
             },
             Err(error) => self.search_error = Some(error),
+        }
+    }
+
+    /// Every match replace all changes: the matches found, or, when the
+    /// limit cut the search off, all of them in the buffer (and the search
+    /// scope) found again without the limit.
+    pub(crate) fn matches_to_replace(&mut self) -> Vec<Range<usize>> {
+        let Some(search) = &self.search else {
+            return Vec::new();
+        };
+        if self.compiled.complete() {
+            return self.matches.clone();
+        }
+        let mut compiled = search::Compiled::default();
+        let Ok(found) = search::find_all(&self.buffer, search, &mut compiled, usize::MAX) else {
+            return Vec::new();
+        };
+        match &self.search_scope {
+            Some(scope) => search::within(found, scope.iter().map(|m| &m.range)),
+            None => found.to_vec(),
         }
     }
 
@@ -912,13 +956,16 @@ impl State {
 
     /// Folds every fold that can start (`true`), nested ones too, or
     /// unfolds everything.
-    pub(crate) fn fold_all(&mut self, fold: bool) {
+    pub(crate) fn fold_all(&mut self, fold: bool) -> bool {
         if fold {
             let ranges = self.fold_candidates().to_vec();
-            self.add_folds(ranges);
-        } else if !self.folded.is_empty() {
+            self.add_folds(ranges)
+        } else if self.folded.is_empty() {
+            false
+        } else {
             self.folded.clear();
             self.sync_folds();
+            true
         }
     }
 
@@ -1089,6 +1136,14 @@ impl State {
         )
     }
 
+    /// Where `line` is at the top of the viewport: the top of its first
+    /// row's text in the rows' box, past the blocks above it (a line a fold
+    /// hides: the fold's first row; past the last line: the last).
+    pub(crate) fn top_line_y(&self, line: usize) -> Points {
+        let line = line.min(self.buffer.line_count().saturating_sub(1));
+        self.display.row_top(self.display.line_row(line))
+    }
+
     /// How tall a page is in rows of a line's height: the viewport's
     /// height less a line kept for context. A page moves by that height,
     /// taller rows and blocks counted.
@@ -1124,8 +1179,11 @@ impl State {
         if row >= self.display.row_count() {
             return RowContent::default();
         }
-        let info = self.display.row(row).clone();
+        let mut info = self.display.row(row).clone();
         let row_text = self.display.row_text(&self.buffer, row);
+        // What the row draws: a very long one, its start.
+        let cut = row_text.range.end < info.range.end;
+        info.range = row_text.range.clone();
         let line_start = self.buffer.line_start(info.line);
         // Boundaries where the style changes, in buffer offsets.
         let mut cuts: Vec<usize> = vec![info.range.start, info.range.end];
@@ -1196,6 +1254,7 @@ impl State {
                 let font = SpanFont {
                     family: font.family.clone(),
                     size: font.size / scale,
+                    weight: font.weight,
                 };
                 (r, font)
             })
@@ -1396,6 +1455,7 @@ impl State {
         RowContent {
             spans,
             folded,
+            cut,
             line_decorations,
             line_height: (height != self.line_height()).then(|| height / scale),
         }
@@ -1508,9 +1568,11 @@ impl State {
         self.label_widths.retain(|key, _| keys.contains(&key.0));
         self.decorations = marks;
         let had_fonts = self.has_fonts;
-        self.has_fonts = items
-            .iter()
-            .any(|d| d.font_family.is_some() || valid_size(d.font_size).is_some());
+        self.has_fonts = items.iter().any(|d| {
+            d.font_family.is_some()
+                || valid_size(d.font_size).is_some()
+                || valid_weight(d.font_weight).is_some()
+        });
         self.decoration_items = items;
         let fonts_changed = if self.has_fonts || had_fonts {
             self.update_fonts()
@@ -1718,6 +1780,7 @@ impl State {
         self.display.font_at(at).map(|font| SpanFont {
             family: font.family.clone(),
             size: font.size / scale,
+            weight: font.weight,
         })
     }
 
@@ -1729,6 +1792,7 @@ impl State {
             let mut hasher = FxHasher::default();
             font.family.as_str().hash(&mut hasher);
             font.size.0.to_bits().hash(&mut hasher);
+            font.weight.0.hash(&mut hasher);
             hasher.finish()
         });
         (look, font)
@@ -2017,15 +2081,20 @@ impl State {
     pub(crate) fn match_rects(&self, rows: Range<usize>) -> Vec<(Rect, bool)> {
         let current = self.current_match();
         let (start, end) = self.rows_offsets(rows.clone());
-        let first = self.matches.partition_point(|m| m.end < start);
+        let mut i = self.matches.partition_point(|m| m.end < start);
         let mut out = Vec::new();
-        for (i, m) in self.matches[first..].iter().enumerate() {
-            if m.start > end {
-                break;
+        while let Some(m) = self.matches.get(i).filter(|m| m.start <= end) {
+            // Those past a very long row's cut show nowhere.
+            let row = self.display.row_of(&self.buffer, m.start);
+            let shown = self.display.row(row).range.end;
+            if m.start >= self.display.drawn(&self.buffer, row).end && m.end <= shown {
+                i += self.matches[i..].partition_point(|m| m.end <= shown).max(1);
+                continue;
             }
             for r in self.range_rects(m.clone(), rows.clone(), false) {
-                out.push((r, current == Some(first + i)));
+                out.push((r, current == Some(i)));
             }
+            i += 1;
         }
         out
     }
@@ -2198,19 +2267,15 @@ impl State {
         usize::MAX
     }
 
-    /// The text offsets rows `rows` cover.
+    /// The text offsets rows `rows` draw.
     fn rows_offsets(&self, rows: Range<usize>) -> (usize, usize) {
         let count = self.display.row_count();
         if count == 0 {
             return (0, 0);
         }
         let first = self.display.row(rows.start.min(count - 1)).range.start;
-        let last = self
-            .display
-            .row(rows.end.saturating_sub(1).min(count - 1))
-            .range
-            .end;
-        (first, last)
+        let last = rows.end.saturating_sub(1).min(count - 1);
+        (first, self.display.drawn(&self.buffer, last).end)
     }
 
     /// The size of the rows' box: the widest row (without soft wrap) and
@@ -2310,6 +2375,7 @@ mod bench {
         let font = Font {
             family: "monospace".into(),
             size: px(13.0),
+            weight: FontWeight::NORMAL,
             line_height: px(20.0),
         };
         let measure: Rc<dyn Fn(&str) -> Points> =
@@ -2443,7 +2509,11 @@ fn label_key(decoration: &EditorDecoration) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::editor::{buffer::EditKind, commands::Outcome, display::units};
+    use crate::editor::{
+        buffer::EditKind,
+        commands::Outcome,
+        display::{DRAWN_CHARS, units},
+    };
 
     /// Folds by indentation: lines 0..=4 under line 0, 1..=2 under line 1.
     const TEXT: &str = "fn a() {\n    if x {\n        y();\n    }\n    z();\n}\nw\n";
@@ -2452,6 +2522,7 @@ mod tests {
         let font = Font {
             family: "monospace".into(),
             size: px(13.0),
+            weight: FontWeight::NORMAL,
             line_height: px(20.0),
         };
         let measure: Rc<dyn Fn(&str) -> Points> =
@@ -2489,6 +2560,26 @@ mod tests {
         );
         assert_eq!(rects[1].origin.x, px(0.0));
         assert_eq!(rects[1].size.width, px(48.0));
+    }
+
+    #[test]
+    fn replace_all_reaches_matches_past_the_limit() {
+        let lines = MATCH_LIMIT + 2_000;
+        let text = "x\n".repeat(lines);
+        let mut st = state(&text);
+        st.set_search(Some(EditorSearch::new("x".to_owned())));
+        assert_eq!(st.matches.len(), MATCH_LIMIT);
+        assert_eq!(st.matches_to_replace().len(), lines);
+
+        // A search in a selection past the limit finds every match in it.
+        let from = (MATCH_LIMIT + 1_000) * 2;
+        st.selections = Selections::single(Selection::new(from, text.len()));
+        let mut scoped = EditorSearch::new("x".to_owned());
+        scoped.in_selection = true;
+        st.set_search(Some(scoped));
+        let ranges = st.matches_to_replace();
+        assert_eq!(ranges.len(), 1_000);
+        assert!(ranges.iter().all(|r| r.start >= from));
     }
 
     fn pairs(folds: &[FoldRange]) -> Vec<(usize, usize)> {
@@ -2830,6 +2921,7 @@ mod tests {
         let big = Some(SpanFont {
             family: "monospace".into(),
             size: px(26.0),
+            weight: FontWeight::NORMAL,
         });
         let compose = |st: &mut State, at: usize| {
             st.selections = Selections::single(Selection::caret(at));
@@ -3209,11 +3301,13 @@ mod tests {
         let font = Font {
             family: "SF Mono, Menlo, PingFang SC".into(),
             size: Points(13.0),
+            weight: FontWeight::NORMAL,
             line_height: Points(20.0),
         };
         let css = font.css();
         assert_eq!(css, "13px \"SF Mono\", \"Menlo\", \"PingFang SC\"");
         let parsed = nsh_core::canvas::CanvasFont::parse(&css).expect("valid CSS font");
+        assert_eq!(parsed.weight, 400);
         assert_eq!(
             nsh_core::font_families(parsed.family.as_deref().unwrap()).collect::<Vec<_>>(),
             vec![
@@ -3222,6 +3316,19 @@ mod tests {
                 nsh_core::FamilyName::Named("PingFang SC"),
             ]
         );
+
+        let semibold = Font {
+            weight: FontWeight::SEMIBOLD,
+            ..font
+        };
+        let semibold_css = semibold.css();
+        assert_eq!(
+            semibold_css,
+            "600 13px \"SF Mono\", \"Menlo\", \"PingFang SC\""
+        );
+        let parsed_semibold =
+            nsh_core::canvas::CanvasFont::parse(&semibold_css).expect("valid semibold CSS font");
+        assert_eq!(parsed_semibold.weight, 600);
     }
 
     /// "due @2026-11-25 ok": the date (bytes 4..15) a label.
@@ -3641,6 +3748,7 @@ mod tests {
         let big = SpanFont {
             family: "monospace".into(),
             size: px(26.0),
+            weight: FontWeight::NORMAL,
         };
         // One unit in the heading's font (16 points a char) until its box
         // reports its width; the row as tall as the heading's.
@@ -3701,6 +3809,7 @@ mod tests {
         let big = Some(SpanFont {
             family: "monospace".into(),
             size: px(26.0),
+            weight: FontWeight::NORMAL,
         });
         assert_eq!(content.spans.len(), 1);
         assert_eq!(content.spans[0].font, big);
@@ -3715,6 +3824,7 @@ mod tests {
         let menlo = Some(SpanFont {
             family: "Menlo".into(),
             size: px(13.0),
+            weight: FontWeight::NORMAL,
         });
         assert_eq!(
             fonts,
@@ -3770,6 +3880,7 @@ mod tests {
             Some(SpanFont {
                 family: family.into(),
                 size: px(26.0),
+                weight: FontWeight::NORMAL,
             })
         };
         assert_eq!(
@@ -3790,6 +3901,7 @@ mod tests {
         st.font = Font {
             family: "monospace".into(),
             size: px(26.0),
+            weight: FontWeight::NORMAL,
             line_height: px(40.0),
         };
         st.font_scale = 2.0;
@@ -3811,7 +3923,127 @@ mod tests {
             Some(SpanFont {
                 family: "monospace".into(),
                 size: px(26.0),
+                weight: FontWeight::NORMAL,
             })
+        );
+    }
+
+    #[test]
+    fn decorations_set_font_weight_for_measurement_labels_and_composition() {
+        let mut st = state("ab @x end\n");
+        st.set_measure_font(Rc::new(|font: &Font| {
+            let per_char = if font.weight.0 >= 700 {
+                16.0
+            } else if font.weight.0 >= 600 {
+                12.0
+            } else {
+                8.0
+            };
+            Rc::new(move |text: &str| px(text.chars().count() as f32 * per_char))
+        }));
+        let semibold = EditorDecoration {
+            font_weight: Some(FontWeight::SEMIBOLD),
+            ..decoration(0, 0, 9)
+        };
+        decorate(&mut st, vec![semibold, labeled(0, 3, 5, "Tag")]);
+
+        // Measured at 12pt/char instead of base 8pt/char, without growing rows.
+        assert_eq!(st.display.row_height(0), px(20.0));
+        assert_eq!(st.display.row_top(1), px(20.0));
+        assert_eq!(st.row_content(0, None).line_height, None);
+        assert_eq!(st.caret_point(3).x, px(36.0));
+        assert_eq!(st.caret_point(9).x, px(120.0));
+        st.selections = Selections::single(Selection {
+            anchor: 0,
+            head: 9,
+            ..Selection::caret(9)
+        });
+        assert_eq!(st.selection_rects(0..1)[0].size.width, px(120.0));
+        assert_eq!(st.offset_at(Pt::new(px(118.0), px(10.0))), 9);
+
+        let span_font = SpanFont {
+            family: "monospace".into(),
+            size: px(13.0),
+            weight: FontWeight::SEMIBOLD,
+        };
+        assert_eq!(st.label_font(3), Some(span_font.clone()));
+        let normal_font = SpanFont {
+            weight: FontWeight::NORMAL,
+            ..span_font.clone()
+        };
+        assert_ne!(
+            st.label_key(1, Some(&span_font)),
+            st.label_key(1, Some(&normal_font))
+        );
+        let spans = st.row_content(0, None).spans;
+        assert_eq!(spans[0].font, Some(span_font.clone()));
+
+        // Composition inside a semibold run takes that weight.
+        st.selections = Selections::single(Selection::caret(1));
+        st.composition = Some("ni".to_owned());
+        assert_eq!(st.composing().map(|c| c.width), Some(px(24.0)));
+        assert_eq!(
+            st.row_content(0, st.composing().as_ref()).spans[1].font,
+            Some(span_font)
+        );
+    }
+
+    #[test]
+    fn the_innermost_decoration_sets_font_weight_independently() {
+        let mut st = state("aaaaaaaaaa\n");
+        let outer = EditorDecoration {
+            font_size: Some(px(26.0)),
+            font_weight: Some(FontWeight::SEMIBOLD),
+            ..decoration(0, 0, 10)
+        };
+        let inner_family = EditorDecoration {
+            font_family: Some("Menlo".into()),
+            ..decoration(0, 2, 4)
+        };
+        let inner_normal = EditorDecoration {
+            font_weight: Some(FontWeight::NORMAL),
+            ..decoration(0, 4, 6)
+        };
+        // Invalid weights are ignored, keeping the outer weight.
+        let invalid_zero = EditorDecoration {
+            font_weight: Some(FontWeight(0)),
+            ..decoration(0, 6, 8)
+        };
+        let invalid_high = EditorDecoration {
+            font_weight: Some(FontWeight(1000)),
+            ..decoration(0, 8, 10)
+        };
+        decorate(
+            &mut st,
+            vec![
+                outer,
+                inner_family,
+                inner_normal,
+                invalid_zero,
+                invalid_high,
+            ],
+        );
+        let fonts: Vec<(String, Option<SpanFont>)> = st
+            .row_content(0, None)
+            .spans
+            .into_iter()
+            .map(|s| (s.text, s.font))
+            .collect();
+        let sf = |family: &'static str, weight: FontWeight| {
+            Some(SpanFont {
+                family: family.into(),
+                size: px(26.0),
+                weight,
+            })
+        };
+        assert_eq!(
+            fonts,
+            vec![
+                ("aa".to_owned(), sf("monospace", FontWeight::SEMIBOLD)),
+                ("aa".to_owned(), sf("Menlo", FontWeight::SEMIBOLD)),
+                ("aa".to_owned(), sf("monospace", FontWeight::NORMAL)),
+                ("aaaa".to_owned(), sf("monospace", FontWeight::SEMIBOLD)),
+            ]
         );
     }
 
@@ -3864,6 +4096,20 @@ mod tests {
         // A press in the room is the block's: the state's rows say no
         // row's text is there.
         assert!(st.display.in_block_room(px(40.0)));
+    }
+
+    #[test]
+    fn a_lines_top_is_its_first_rows_text_past_the_blocks_above_it() {
+        let mut st = state("a\nb\nc\nd");
+        assert!(st.set_blocks(vec![EditorBlock::above("x", 2, px(30.0))]));
+        assert_eq!(st.top_line_y(1), px(20.0));
+        assert_eq!(st.top_line_y(2), px(70.0));
+        // A line a fold hides is at its fold's first row.
+        assert!(st.set_folds(vec![FoldRange { start: 0, end: 1 }]));
+        assert_eq!(st.top_line_y(1), st.top_line_y(0));
+        assert_eq!(st.top_line_y(0), px(0.0));
+        // Past the last line: the last.
+        assert_eq!(st.top_line_y(99), st.top_line_y(3));
     }
 
     #[test]
@@ -4015,6 +4261,7 @@ mod tests {
         let font = Font {
             family: "monospace".into(),
             size: px(13.0),
+            weight: FontWeight::NORMAL,
             line_height: px(20.0),
         };
         let measure: Rc<dyn Fn(&str) -> Points> = Rc::new(move |text: &str| {
@@ -4349,6 +4596,7 @@ mod tests {
         let menlo = SpanFont {
             family: "Menlo".into(),
             size: px(13.0),
+            weight: FontWeight::NORMAL,
         };
         // Reassemble all wrapped rows of line 0 and verify exact text + whole-file decoration.
         let mut joined = String::new();
@@ -4374,6 +4622,17 @@ mod tests {
         assert!(mid_content.spans.iter().skip(1).any(|s| s.token.is_some()
             && s.token != Some(Token::Comment)
             && s.font.as_ref() == Some(&menlo)));
+    }
+
+    #[test]
+    fn laying_the_same_text_out_again_keeps_its_tokens() {
+        use crate::editor::EditorToken;
+
+        let mut st = state("ab cd\n");
+        set_line_tokens(&mut st, vec![(0, vec![(0..2, EditorToken::Keyword)])]);
+        st.relayout();
+        let tokens = st.highlighter.as_ref().and_then(|h| h.tokens(0));
+        assert_eq!(tokens.map(<[_]>::len), Some(1));
     }
 
     #[test]
@@ -4481,6 +4740,54 @@ mod tests {
                 ("da".to_owned(), Some(Token::Keyword), true),
                 ("一b".to_owned(), Some(Token::Keyword), false),
             ]
+        );
+    }
+
+    #[test]
+    fn a_very_long_line_draws_its_start_and_keeps_its_text() {
+        let line = "const value = compute(1, 2);".repeat(48_571);
+        let mut st = state(&format!("{line}\nlast"));
+        let drawn = |st: &State| {
+            let content = st.row_content(0, None);
+            assert!(content.cut);
+            content.spans.iter().map(|s| s.text.len()).sum::<usize>()
+        };
+        assert_eq!(drawn(&st), DRAWN_CHARS);
+        assert!(!st.row_content(1, None).cut);
+        // Typing at the line's end edits the text; the caret is at the cut.
+        let cut = st.caret_point(DRAWN_CHARS);
+        st.selections = Selections::single(Selection::caret(line.len()));
+        assert_eq!(st.caret_point(line.len()), cut);
+        if let Outcome::Edited(changes) = st.editing(10, |e| e.insert("x")) {
+            st.changed(&changes);
+        }
+        assert_eq!(st.buffer.text(), format!("{line}x\nlast"));
+        assert_eq!(drawn(&st), DRAWN_CHARS);
+        // The whole line is selected, its rectangle up to the cut.
+        st.selections = Selections::single(Selection::new(0, line.len() + 1));
+        assert_eq!(
+            st.buffer.slice(st.selections.primary().range()),
+            format!("{line}x")
+        );
+        let rects = st.selection_rects(0..2);
+        assert_eq!(rects.len(), 1);
+        assert_eq!(rects[0].size.width, cut.x);
+        // Every match is found; those past the cut show nowhere.
+        st.search = Some(EditorSearch {
+            query: "last".into(),
+            ..Default::default()
+        });
+        st.find();
+        assert_eq!(st.match_rects(0..2).len(), 1);
+        st.search = Some(EditorSearch {
+            query: "value".into(),
+            ..Default::default()
+        });
+        st.find();
+        assert_eq!(st.matches.len(), MATCH_LIMIT);
+        assert_eq!(
+            st.match_rects(0..2).len(),
+            DRAWN_CHARS / "const value = compute(1, 2);".len()
         );
     }
 }

@@ -810,8 +810,22 @@ fn md_block(block: &Block, indent: &str, out: &mut String) {
                     out.push(' ');
                     let mut text = String::new();
                     md_inlines(&cell.content, &mut text);
-                    out.push_str(&text.replace('|', "\\|").replace('\n', " "));
+                    // Plain text is already escaped. Inline code and link
+                    // destinations can still contain a bare separator.
+                    let mut escaped = false;
+                    for c in text.chars() {
+                        if c == '|' && !escaped {
+                            out.push('\\');
+                        }
+                        out.push(if c == '\n' { ' ' } else { c });
+                        escaped = c == '\\' && !escaped;
+                    }
                     out.push_str(" |");
+                    // Keep the following cells under their headings even
+                    // though Markdown has no colspan.
+                    for _ in 1..cell.span() {
+                        out.push_str("  |");
+                    }
                 }
             };
             // Markdown has no table without a header: a table with none
@@ -824,6 +838,11 @@ fn md_block(block: &Block, indent: &str, out: &mut String) {
                 false => (table.head.as_slice(), table.rows.as_slice()),
             };
             row(head, out);
+            // The reader leaves a row short that misses many cells: a header
+            // must have as many as the line under it, or it is no table.
+            for _ in head.iter().map(TableCell::span).sum::<usize>()..columns {
+                out.push_str("  |");
+            }
             out.push('\n');
             out.push_str(indent);
             out.push('|');
@@ -905,12 +924,19 @@ fn md_inline(inline: &Inline, out: &mut String) {
         Inline::Subscript { content } => tag("sub", content, out),
         Inline::Small { content } => tag("small", content, out),
         Inline::Code { code } => {
-            let ticks = if code.contains('`') { "``" } else { "`" };
-            let pad = if code.starts_with('`') || code.ends_with('`') {
-                " "
-            } else {
-                ""
-            };
+            // The delimiter is longer than any run of backticks inside, and
+            // a space on each side keeps a backtick from touching it or a
+            // space of the code from being stripped as the span's own.
+            let longest = code
+                .split(|c| c != '`')
+                .map(str::len)
+                .max()
+                .unwrap_or_default();
+            let ticks = "`".repeat(longest + 1);
+            let edge = code.starts_with('`') || code.ends_with('`');
+            let spaced =
+                code.starts_with(' ') && code.ends_with(' ') && !code.trim_matches(' ').is_empty();
+            let pad = if edge || spaced { " " } else { "" };
             let _ = write!(out, "{ticks}{pad}{code}{pad}{ticks}");
         }
         Inline::Keyboard { text } => {
@@ -975,6 +1001,14 @@ fn md_url(url: &str) -> String {
 /// written ([`escape_markdown`]).
 fn escape_block_start(out: &mut String, from: usize) {
     let line = &out[from..];
+    // Three dashes, even with spaces between them, would become a rule.
+    if line.starts_with('-')
+        && line.bytes().all(|b| matches!(b, b'-' | b' ' | b'\t'))
+        && line.bytes().filter(|&b| b == b'-').count() >= 3
+    {
+        out.insert(from, '\\');
+        return;
+    }
     let digits = line.bytes().take_while(u8::is_ascii_digit).count();
     let at = match line.as_bytes().get(digits) {
         Some(b'.' | b')') if (1..=9).contains(&digits) => digits,
@@ -1404,6 +1438,16 @@ mod tests {
         assert_eq!(without_list_markers("1.5\tx"), "1.5\tx");
     }
 
+    #[test]
+    fn copied_hyphens_remain_a_paragraph() {
+        for text in ["---", "------", "-- --", "--hello"] {
+            let source = Parser::new().html(&format!("<p>{text}</p>"));
+            let md = to_markdown(&source);
+            assert_eq!(doc(&md).plain_text(), text);
+        }
+        assert_eq!(to_markdown(&doc("---")), "---");
+    }
+
     // A paragraph that starts as a list item would: its number is its
     // text, not a marker (#3284).
     #[test]
@@ -1561,12 +1605,33 @@ mod tests {
     }
 
     #[test]
+    fn copied_pipes_stay_in_the_cell() {
+        let html = "<table><tr><th>A</th><th>B</th></tr><tr><td>a|b</td><td><code>c|d</code></td></tr></table>";
+        let md = to_markdown(&Parser::new().html(html));
+        assert_eq!(md, "| A | B |\n| --- | --- |\n| a\\|b | `c\\|d` |");
+        assert_eq!(doc(&md).plain_text(), "A\tB\na|b\tc|d");
+    }
+
+    #[test]
     fn table_rows_keep_the_header() {
         let md = "| a | b |\n| --- | --- |\n| 1 | 2 |\n| 3 | 4 |";
         assert_eq!(
             sel(md, "3\t4", TextSelectionFormat::Markdown),
             "| a | b |\n| --- | --- |\n| 3 | 4 |"
         );
+    }
+
+    #[test]
+    fn copied_spanning_cells_keep_their_columns() {
+        let html = "<table><tr><th colspan=2>Group</th><th>C</th></tr>\
+                    <tr><td>A</td><td>B</td><td>3</td></tr>\
+                    <tr><td colspan=2>Total</td><td>4</td></tr></table>";
+        let md = to_markdown(&Parser::new().html(html));
+        assert_eq!(
+            md,
+            "| Group |  | C |\n| --- | --- | --- |\n| A | B | 3 |\n| Total |  | 4 |"
+        );
+        assert!(matches!(&doc(&md).blocks[..], [Block::Table(_)]));
     }
 
     /// A table without a header copies without one: no empty header row
@@ -1595,6 +1660,39 @@ mod tests {
             ),
             "| 1 | 2 |\n| --- | --- |"
         );
+    }
+
+    /// The reader leaves a row short that misses many cells. Copied as the
+    /// header it is filled up: Markdown reads no table whose header has fewer
+    /// cells than the line under it.
+    #[test]
+    fn a_short_first_row_copies_as_a_full_header() {
+        let wide = "<td>b</td>".repeat(70);
+        for cell in ["td", "th"] {
+            let first = format!("<{cell}>a</{cell}>");
+            let html = format!("<table><tr>{first}</tr><tr>{wide}</tr></table>");
+            let md = to_markdown(&Parser::new().html(&html));
+            let copied = doc(&md);
+            let [Block::Table(table)] = &copied.blocks[..] else {
+                panic!("{cell}: {md}");
+            };
+            assert_eq!(table.head.len(), 70, "{cell}");
+            assert_eq!(table.rows.len(), 1, "{cell}");
+            assert_eq!(table.rows[0].len(), 70, "{cell}");
+        }
+    }
+
+    /// Copied as Markdown, an inline code span reads back as the same
+    /// code, whatever backticks or edge spaces it holds.
+    #[test]
+    fn inline_code_round_trips_through_markdown() {
+        for code in ["a``b", "a```b", "``", "`a`", " a ", "`", "a`b"] {
+            let source = Parser::new().html(&format!("<p><code>{code}</code></p>"));
+            assert_eq!(source.plain_text(), code);
+            let md = to_markdown(&source);
+            let read = Parser::new().markdown(&md);
+            assert_eq!(read.plain_text(), code, "copied as {md:?}");
+        }
     }
 
     #[test]

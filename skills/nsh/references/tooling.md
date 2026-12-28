@@ -98,7 +98,7 @@ nsh dev --server-only            # TSX and mixed: serve hosts you start yourself
 
 - An unhandled rejection is logged as an error with a mapped stack. A handler attached in the same turn counts as handling it.
 - **Error overlay** in development: a build failure with a code frame, an error evaluating the bundle, an uncaught exception in a handler, timer or effect. Tap to dismiss.
-- `nsh symbolicate <map> [input]` maps `bundle.js:LINE:COL` from a reported error back to sources.
+- `nsh symbolicate <map> [input]` maps `bundle.js:LINE:COL` from a reported error back to sources. For a packaged app the map is `<Name>-<target>.map`, which `nsh package` writes next to the package; keep it with each release.
 
 ## Trace and performance
 
@@ -109,6 +109,14 @@ nsh test App.test.tsx --trace                        # every mount batch, under 
 nsh test App.tsx --trace                             # first frame, then 1.2 s idle
 echo 'await app.press("Add")' | nsh test App.tsx --trace        # and a press
 echo 'await app.press("Add")' | nsh test App.tsx --trace --target ios   # the same on a simulator
+```
+
+`--target <platform> --headless` runs the platform's own host with nothing on the screen: no window, dialog, Simulator or emulator window, and nothing left running. Use it to check an app and take pictures (`app.screenshot(path)`) while the user works; every target takes it. Linux needs Xvfb; iOS and Android run in a simulator and an emulator of NSH's own. To take many steps, keep one app open and attach (not on Android):
+
+```sh
+nsh test --target ios --headless                     # the app's tests, on the newest iPhone
+nsh run --target macos --headless                    # in one terminal (or the background)
+echo 'await app.press("Add"); await app.screenshot("a.png")' | nsh test --attach
 ```
 
 `perf commit: 10 ops, 151µs (list js 2µs), 8 mount items, 27 nodes` is one commit. Use `--trace` to see which native views a change creates or updates: a press that recreates a list means a binding is wrong. In Rust, set `EngineConfig::trace = true` and call `app.observe(..)`. `--limits` (TSX) runs the app under an embedding host's limits: `--limits memory=128MB,call=500ms`.

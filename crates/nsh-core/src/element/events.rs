@@ -316,7 +316,7 @@ fn cancel_reason(name: &str) -> Option<crate::webview::CancelReason> {
     }
 }
 
-thread_local! {
+crate::pooled_thread_local! {
     /// The web view a download event is being dispatched to: its node and
     /// the executor that reaches it. Set only while its listener runs, so
     /// the event's handle cannot be made anywhere else.
@@ -585,6 +585,10 @@ pub(crate) fn text(p: &EventPayload) -> Option<Cow<'_, str>> {
 
 pub(crate) fn key(p: &EventPayload) -> Option<Cow<'_, str>> {
     string(p, "key").map(Cow::Borrowed)
+}
+
+pub(crate) fn text_input(p: &EventPayload) -> Option<Cow<'_, str>> {
+    string(p, "text").map(Cow::Borrowed)
 }
 
 pub(crate) fn action(p: &EventPayload) -> Option<Cow<'_, str>> {

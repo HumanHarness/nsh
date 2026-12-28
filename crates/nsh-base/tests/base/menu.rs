@@ -23,12 +23,15 @@ use std::{
 };
 
 use nsh_base::{
-    ContextMenuEvents, MenuButtonItem, MenuEvent, SubmenuEvent, context_menu, dialog, input, menu,
-    menu_item, submenu,
+    ContextMenuEvents, MenuButtonItem, MenuEvent, PopoverEvent, SubmenuEvent, context_menu, dialog,
+    input, menu, menu_item, popover, submenu, toolbar, toolbar_group,
 };
 use nsh_core::{
     Checked, Command, MountItem, NodeId, Size,
-    element::Root,
+    element::{
+        Root,
+        desktop::{open_window, window},
+    },
     platform::{CONTEXT_MENU_COMPONENT, Idiom, Os},
     prelude::*,
 };
@@ -480,7 +483,8 @@ fn FileMenu() -> impl IntoElement {
 }
 
 /// A search field over the File menu: the field edits while the pointer
-/// opens the menu. The text says the item chosen last.
+/// opens the menu, whose trigger takes no focus from it (`focusable(false)`,
+/// as a toolbar's button on macOS). The text says the item chosen last.
 #[component]
 fn FieldAndMenu() -> impl IntoElement {
     let chose = signal("none");
@@ -500,6 +504,7 @@ fn FieldAndMenu() -> impl IntoElement {
                 .trigger(
                     view()
                         .test_id("file")
+                        .focusable(false)
                         .w(px(80.0))
                         .h(px(30.0))
                         .child(text("File")),
@@ -525,17 +530,35 @@ fn a_menu_the_pointer_opens_over_an_editing_field_takes_the_arrows() {
         app.app.screen().input_text("id:search").unwrap(),
         Some("ab")
     );
-    // Letters still go to the field while the menu is open; Home goes in.
+    // Home goes in too.
     app.app.press("id:file").unwrap();
     app.app.wait_for("Open").unwrap();
-    app.app.type_text("id:search", "c").unwrap();
+    app.app.press_key("home").unwrap();
+    app.app.press_key("enter").unwrap();
+    app.app.wait_for("text:chose:Open").unwrap();
+}
+
+#[test]
+fn a_menu_the_pointer_opens_over_an_editing_field_takes_the_letters() {
+    let mut app = start_with(nsh_testing::windowed_root::<FieldAndMenu>());
+    app.app.type_text("id:search", "ab").unwrap();
+    // While the menu is closed the field types what the keys type.
+    app.app.press_char("c").unwrap();
     assert_eq!(
         app.app.screen().input_text("id:search").unwrap(),
         Some("abc")
     );
-    app.app.press_key("home").unwrap();
+    // Open, a letter moves the focus to the item it starts, as the arrows
+    // enter the menu: the field keeps its text.
+    app.app.press("id:file").unwrap();
+    app.app.wait_for("Open").unwrap();
+    app.app.press_char("s").unwrap();
     app.app.press_key("enter").unwrap();
-    app.app.wait_for("text:chose:Open").unwrap();
+    app.app.wait_for("text:chose:Save").unwrap();
+    assert_eq!(
+        app.app.screen().input_text("id:search").unwrap(),
+        Some("abc")
+    );
 }
 
 /// A menu with a filter field of its own above its items.
@@ -904,6 +927,252 @@ fn a_choice_that_moves_the_focus_out_of_the_menu_keeps_it_there() {
     }
 }
 
+/// A popup with a Rename choice that makes a field with `autoFocus`, as one
+/// that starts editing in place does; the popup's `open` is the app's when
+/// `controlled` (the field is then made in the commit that closes it). The
+/// text logs the focus the trigger and the field take and lose.
+#[derive(Clone, PartialEq, Props)]
+struct EditPopupProps {
+    controlled: bool,
+    popover: bool,
+    /// The field is in a dialog the choice opens, not on the page.
+    in_dialog: bool,
+    /// The field is hidden: it cannot take the focus.
+    hidden: bool,
+}
+
+#[component]
+fn EditPopup(props: EditPopupProps) -> impl IntoElement {
+    let (in_dialog, hidden) = (props.in_dialog, props.hidden);
+    let log = signal(String::from("focus"));
+    let note = move |what: &'static str| log.update(|log| log.push_str(what));
+    let (open, editing) = (signal(false), signal(false));
+    let trigger = view()
+        .test_id("actions")
+        .w(px(80.0))
+        .h(px(30.0))
+        .on_focus(move |_: &()| note(" trigger"))
+        .child(text("Actions"));
+    let popup = if props.popover {
+        let mut popover = popover();
+        if props.controlled {
+            popover =
+                popover
+                    .open(move || Some(open.get()))
+                    .on_open_change(move |e: &PopoverEvent| {
+                        if let PopoverEvent::OpenChange(next, _) = e {
+                            open.set(*next);
+                        }
+                    });
+        }
+        popover
+            .trigger(trigger)
+            .child(
+                view()
+                    .test_id("rename")
+                    .on_press(move || {
+                        editing.set(true);
+                        open.set(false);
+                    })
+                    .child(text("Rename")),
+            )
+            .into_element()
+    } else {
+        let mut menu = menu();
+        if props.controlled {
+            menu = menu
+                .open(move || Some(open.get()))
+                .on_open_change(move |e: &MenuEvent| {
+                    if let MenuEvent::OpenChange(next, _) = e {
+                        open.set(*next);
+                    }
+                });
+        }
+        menu.trigger(trigger)
+            .child(
+                menu_item()
+                    .on_select(move || editing.set(true))
+                    .child(text("Rename")),
+            )
+            .into_element()
+    };
+    view()
+        .pt(px(100.0))
+        .pl(px(40.0))
+        .child(
+            // Configured again as the choice is made, it does not ask for
+            // the focus again.
+            input()
+                .auto_focus(true)
+                .placeholder(move || if editing.get() { "Renaming" } else { "Name" })
+                .w(px(120.0))
+                .h(px(30.0)),
+        )
+        .child(popup)
+        .child(when(
+            move || editing.get(),
+            move || {
+                let field = input()
+                    .test_id("field")
+                    .auto_focus(true)
+                    .w(px(120.0))
+                    .h(px(30.0))
+                    .on_focus(move |_: &()| note(" field"))
+                    .on_blur(move |_: &()| note(" blur"));
+                if in_dialog {
+                    dialog().label("Rename").child(field).into_element()
+                } else {
+                    view()
+                        .style_when(move || hidden, |s| s.invisible())
+                        .child(field)
+                        .into_element()
+                }
+            },
+        ))
+        .child(text(move || log.get()))
+}
+
+/// Opens an [`EditPopup`] on `os` and chooses Rename, with the pointer or
+/// the keys, the focus in the field before the trigger as it opens. What the log
+/// says since it opened, whether what is typed then is the field's, and
+/// how many views the choice told to take the focus.
+fn choose_rename(props: EditPopupProps, os: Os, pointer: bool) -> (String, bool, usize) {
+    let popover = props.popover;
+    let mut app = start_on(
+        nsh_testing::windowed_root_with::<EditPopup>(move || props.clone()),
+        os,
+    );
+    if pointer {
+        app.app.press("id:actions").unwrap();
+        app.app.wait_for("Rename").unwrap();
+        app.app.hover("text:Rename").unwrap();
+    } else {
+        app.app.press_key("tab").unwrap();
+        app.app.press_key("enter").unwrap();
+        app.app.wait_for("Rename").unwrap();
+        if popover {
+            // Unlike a menu, it leaves the focus on its trigger.
+            app.app.press_key("tab").unwrap();
+        }
+    }
+    let focuses = |app: &App| {
+        let commands = app.app.screen().commands().iter();
+        commands.filter(|(_, c)| *c == Command::Focus).count()
+    };
+    let told = focuses(&app);
+    let log = |app: &App| {
+        let texts = app.app.screen().texts();
+        let log = texts.iter().find(|t| t.starts_with("focus"));
+        log.expect("the log").to_string()
+    };
+    let before = log(&app);
+    if pointer {
+        app.app.press("text:Rename").unwrap();
+    } else {
+        app.app.press_key("enter").unwrap();
+    }
+    app.app.wait(std::time::Duration::from_millis(100)).unwrap();
+    let after = log(&app)[before.len()..].to_string();
+    let told = focuses(&app) - told;
+    app.app.press_key("x").unwrap();
+    let typed = app.app.screen().input_field_text("id:field").unwrap() == Some("x");
+    (after, typed, told)
+}
+
+#[test]
+fn a_choice_that_makes_an_auto_focused_field_leaves_the_focus_in_it() {
+    // #7994: the field takes the focus with no command of the app's, and
+    // the popup closing in the same commit took it back.
+    let mut wrong = Vec::new();
+    for os in [Os::Windows, Os::Linux, Os::MacOs] {
+        for controlled in [false, true] {
+            for (popover, in_dialog) in [(false, false), (false, true), (true, false), (true, true)]
+            {
+                // Only the app closes a popover on a press in it.
+                if popover && !controlled {
+                    continue;
+                }
+                for pointer in [true, false] {
+                    let props = EditPopupProps {
+                        controlled,
+                        popover,
+                        in_dialog,
+                        hidden: false,
+                    };
+                    let took = choose_rename(props, os, pointer);
+                    if took != (" field".to_owned(), true, 0) {
+                        wrong.push(format!(
+                            "{os:?}, controlled {controlled}, popover {popover}, \
+                             in_dialog {in_dialog}, pointer {pointer}: {took:?}"
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+#[test]
+fn a_choice_that_makes_a_hidden_auto_focused_field_gives_the_focus_back() {
+    // The field takes no focus while hidden: the trigger gets it.
+    for controlled in [false, true] {
+        let props = EditPopupProps {
+            controlled,
+            popover: false,
+            in_dialog: false,
+            hidden: true,
+        };
+        let (log, ..) = choose_rename(props, Os::Linux, false);
+        assert!(
+            log.ends_with(" trigger"),
+            "controlled {controlled}: {log:?}"
+        );
+    }
+}
+
+/// A menu whose choice opens a window with a field that has `autoFocus`.
+#[component]
+fn FindMenu() -> impl IntoElement {
+    menu()
+        .trigger(
+            view()
+                .test_id("actions")
+                .w(px(80.0))
+                .h(px(30.0))
+                .child(text("Actions")),
+        )
+        .child(
+            menu_item()
+                .on_select(|| {
+                    open_window(window().id("find").content(|| input().auto_focus(true)));
+                })
+                .child(text("Find")),
+        )
+}
+
+#[test]
+fn a_choice_that_makes_an_auto_focused_field_in_a_window_gives_the_focus_back() {
+    // Each window has its own focus: the page's goes back to the trigger.
+    let mut app = start_on(nsh_testing::windowed_root::<FindMenu>(), Os::Linux);
+    app.app.press_key("tab").unwrap();
+    app.app.press_key("enter").unwrap();
+    app.app.wait_for("Find").unwrap();
+    let trigger = app.app.screen().press_target("id:actions").unwrap();
+    let told = |app: &App| {
+        let commands = app.app.screen().commands().iter();
+        commands
+            .filter(|(id, c)| Some(*id) == trigger && *c == Command::Focus)
+            .count()
+    };
+    let before = told(&app);
+    app.app.press_key("enter").unwrap();
+    app.app.wait(std::time::Duration::from_millis(300)).unwrap();
+    let made = app.seen.lock().unwrap().items.join("\n");
+    assert!(made.contains("auto_focus: true"), "the window opened");
+    assert_eq!(told(&app), before + 1);
+}
+
 /// A More menu whose Delete item opens a dialog confirming with Return,
 /// as a destructive choice asks first. The text logs what was done.
 #[component]
@@ -1214,6 +1483,39 @@ fn the_arrow_keys_move_between_enabled_items_and_wrap_around() {
             app.app.wait_for(&format!("text:chose:{chosen}")).unwrap();
         }
     }
+}
+
+/// A context menu whose trigger the app focuses.
+#[component]
+fn FocusedMenu() -> impl IntoElement {
+    let doc = element_ref();
+    view()
+        .pt(px(100.0))
+        .child(
+            view()
+                .test_id("focus")
+                .size(px(40.0))
+                .on_press(move |_: &()| doc.focus()),
+        )
+        .child(
+            context_menu()
+                .trigger(
+                    view()
+                        .element_ref(&doc)
+                        .focusable(true)
+                        .size(px(40.0))
+                        .child(text("Document")),
+                )
+                .child(menu_item().child(text("Rename"))),
+        )
+}
+
+#[test]
+fn shift_f10_opens_a_context_menu_on_android() {
+    let mut app = start_on(nsh_testing::windowed_root::<FocusedMenu>(), Os::Android);
+    app.app.press("id:focus").unwrap();
+    app.app.press_key("shift+f10").unwrap();
+    app.app.wait_for("Rename").unwrap();
 }
 
 #[test]
@@ -2899,4 +3201,116 @@ fn a_context_menu_without_a_trigger_warns_and_one_with_does_not() {
         before + 1,
         "a menu without a trigger warns once"
     );
+}
+
+#[component]
+fn UnmountableBarMenus() -> impl IntoElement {
+    let show_file = move || !nsh_core::element::reduce_motion();
+    view().child(nsh_core::element::catch_error(
+        move || {
+            toolbar()
+                .flex_row()
+                .child(
+                    menu()
+                        .trigger(view().w(px(60.0)).h(px(32.0)).child(text("Edit")))
+                        .child(menu_item().child(text("Undo"))),
+                )
+                .child(when(show_file, || {
+                    menu()
+                        .trigger(view().w(px(60.0)).h(px(32.0)).child(text("File")))
+                        .child(menu_item().child(text("New File")))
+                }))
+        },
+        |err, _| text(format!("PANICKED: {}", err.message)),
+    ))
+}
+
+#[test]
+fn unmounting_open_bar_menu_clears_bar_handle_without_panic_on_hover() {
+    let mut app = start_on(
+        nsh_testing::windowed_root::<UnmountableBarMenus>(),
+        Os::MacOs,
+    );
+    // Open Edit first, then hover File to verify both menus share the bar's `open_menu`.
+    app.app.press("text:Edit").unwrap();
+    app.app.wait_for("text:Undo").unwrap();
+    app.app.hover("text:File").unwrap();
+    app.app.wait_for("text:New File").unwrap();
+
+    // Unmount the open File menu while `bar.open_menu` still referenced it.
+    app.app
+        .set_environment("hide-file", |env| env.reduce_motion = true)
+        .unwrap();
+    app.app.settle();
+    assert!(!app.app.shows("File"));
+
+    // Hovering Edit must not invoke the disposed File menu's handle (panic)
+    // and must not open Edit since no menu is currently open.
+    app.app.hover("text:Edit").unwrap();
+    app.app.settle();
+    assert!(
+        app.app
+            .screen()
+            .texts()
+            .iter()
+            .all(|t| !t.starts_with("PANICKED")),
+        "unmounted bar menu caused a panic on hover: {:?}",
+        app.app.screen().texts()
+    );
+    assert!(!app.app.shows("Undo"));
+
+    // Pressing Edit still opens it normally afterward.
+    app.app.press("text:Edit").unwrap();
+    app.app.wait_for("text:Undo").unwrap();
+}
+
+#[component]
+fn DisabledGroupBarMenus() -> impl IntoElement {
+    view().child(
+        toolbar()
+            .flex_row()
+            .child(
+                toolbar_group()
+                    .flex_row()
+                    .child(
+                        menu()
+                            .trigger(view().w(px(60.0)).h(px(32.0)).child(text("File")))
+                            .child(menu_item().child(text("New File"))),
+                    )
+                    .child(
+                        menu()
+                            .trigger(view().w(px(60.0)).h(px(32.0)).child(text("Edit")))
+                            .child(menu_item().child(text("Undo"))),
+                    ),
+            )
+            .child(
+                toolbar_group().flex_row().disabled(true).child(
+                    menu()
+                        .trigger(view().w(px(60.0)).h(px(32.0)).child(text("Admin")))
+                        .child(menu_item().child(text("Danger"))),
+                ),
+            ),
+    )
+}
+
+#[test]
+fn hovering_disabled_bar_menu_trigger_does_not_open_it_or_close_active_menu() {
+    let mut app = start_on(
+        nsh_testing::windowed_root::<DisabledGroupBarMenus>(),
+        Os::MacOs,
+    );
+    app.app.press("text:File").unwrap();
+    app.app.wait_for("text:New File").unwrap();
+
+    // Hovering a menu inside a disabled ToolbarGroup must neither close File
+    // nor force open the disabled Admin menu.
+    app.app.hover("text:Admin").unwrap();
+    app.app.settle();
+    assert!(app.app.shows("New File"));
+    assert!(!app.app.shows("Danger"));
+
+    // Hovering an enabled sibling menu in the same bar still switches menus.
+    app.app.hover("text:Edit").unwrap();
+    app.app.wait_for("text:Undo").unwrap();
+    assert!(!app.app.shows("New File"));
 }

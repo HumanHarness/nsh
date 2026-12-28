@@ -1,7 +1,7 @@
 ---
 title: Reactivity
 description: Signals, computed and linked values, effects, resources, loading boundaries, batch, untracked, cleanup and context in TSX and Rust - how NSH updates exactly what changed, and the mistakes to avoid.
-order: 31
+order: 20
 group: ui
 demo: guide-reactivity
 ---
@@ -348,6 +348,8 @@ effect(move || {
     cleanup(move || ticker.cancel());   // before the next run, or on removal
 });
 ```
+
+The function still reads and writes the signals the component or effect made, and reads its computed values: they go after it. In Rust, writing one of those signals there no longer updates a computed value or anything else that reads it.
 
 In Rust, tasks, timers and intervals (`spawn`, `set_timeout`, `set_interval`) already end with the owner they were made under, so a view's own clock needs no cleanup:
 

@@ -217,13 +217,11 @@ impl Range {
 }
 
 /// A number's text with its other spellings made ASCII (`gpui-base`'s
-/// `normalize_number_input`): full-width digits, signs and dot, the minus
-/// sign (U+2212) and the ideographic full stop; and a decimal comma (a
-/// full-width one too), which the decimal key of many languages' keyboards
-/// types, read as the decimal point while the text has no point of its own.
-pub(crate) fn normalize_number_text(text: &str) -> String {
-    let ascii: String = text
-        .chars()
+/// `normalize_number_input`): full-width digits, signs, dot and comma, the
+/// minus sign (U+2212) and the ideographic full stop. A decimal comma stays
+/// a comma: this is the text the field shows.
+pub(crate) fn ascii_number_text(text: &str) -> String {
+    text.chars()
         .map(|c| match c {
             '\u{FF10}'..='\u{FF19}' => char::from_u32(c as u32 - 0xFF10 + '0' as u32).unwrap_or(c),
             '\u{FF0B}' => '+',
@@ -232,11 +230,35 @@ pub(crate) fn normalize_number_text(text: &str) -> String {
             '\u{FF0C}' => ',',
             c => c,
         })
-        .collect();
-    if !ascii.contains('.') && ascii.matches(',').count() == 1 {
+        .collect()
+}
+
+/// Whether `text` writes its decimals after a comma, as the decimal key of
+/// many languages' keyboards types it: one comma and no point.
+pub(crate) fn has_decimal_comma(text: &str) -> bool {
+    !text.contains('.') && text.matches(',').count() == 1
+}
+
+/// A number's text made ASCII ([`ascii_number_text`]) with a decimal comma
+/// (a full-width one too) read as the decimal point: the text the field's
+/// number is read from.
+pub(crate) fn normalize_number_text(text: &str) -> String {
+    let ascii = ascii_number_text(text);
+    if has_decimal_comma(&ascii) {
         ascii.replacen(',', ".", 1)
     } else {
         ascii
+    }
+}
+
+/// `text`, a number the input wrote itself (a step, a value held to a
+/// bound, the app's value), with the decimal separator of `like`, the
+/// field's text: a comma when the user typed one, else the point.
+pub(crate) fn with_separator_of(text: String, like: &str) -> String {
+    if has_decimal_comma(&ascii_number_text(like)) {
+        text.replacen('.', ",", 1)
+    } else {
+        text
     }
 }
 
@@ -360,7 +382,12 @@ fn decimals(x: f64) -> i32 {
     }
     let mut v = x.abs();
     let mut d = 0;
-    while d < 10 && (v - v.round()).abs() > 1e-9 * v.max(1.0) {
+    // A free slider's keyboard step comes from subtracting its bounds.
+    // Allow that rounding noise, but cap the relative tolerance so that
+    // a millisecond on a Unix timestamp still counts. Scaling a large
+    // value can itself round by a few units in the last place.
+    let tolerance = |v: f64| (1e-9 * v).clamp(1e-9, 1e-6).max(4.0 * f64::EPSILON * v);
+    while d < 10 && (v - v.round()).abs() > tolerance(v) {
         v *= 10.0;
         d += 1;
     }
@@ -426,6 +453,23 @@ mod tests {
         // No step: any value in the range.
         let free = linear(0.0, 1.0, 0.0);
         assert_eq!(free.snap(0.123), 0.123);
+    }
+
+    #[test]
+    fn a_free_slider_ignores_rounding_noise_in_the_width() {
+        let r = linear(36.5, 37.8, 0.0);
+        assert_eq!(r.decimals(), 3);
+        assert_eq!(r.format(36.93381), "36.934");
+        assert_eq!(decimals(1_700_000_000.123), 3);
+        assert_eq!(decimals(1_700_000_000.001), 3);
+    }
+
+    #[test]
+    fn a_large_offset_keeps_its_fraction() {
+        let r = linear(1_700_000_000.25, 1_700_000_005.25, 1.0);
+        assert_eq!(r.step_by(r.min(), 1.0), 1_700_000_001.25);
+        assert_eq!(r.format(r.min()), "1700000000.25");
+        assert_eq!(r.snap(r.max()), r.max());
     }
 
     #[test]
@@ -598,6 +642,10 @@ mod tests {
         assert_eq!(normalize_number_text("－1，5"), "-1.5");
         assert_eq!(normalize_number_text("1,234.5"), "1,234.5");
         assert_eq!(normalize_number_text("1,2,3"), "1,2,3");
+        assert_eq!(ascii_number_text("－1，5"), "-1,5");
+        assert_eq!(with_separator_of("2.5".into(), "1,5"), "2,5");
+        assert_eq!(with_separator_of("2.5".into(), "1.5"), "2.5");
+        assert_eq!(with_separator_of("3".into(), "1,5"), "3");
     }
 
     #[test]

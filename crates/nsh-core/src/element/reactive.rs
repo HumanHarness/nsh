@@ -57,6 +57,12 @@ pub(crate) struct RustData {
     runaway: bool,
     /// Events components that run once emitted, for the core.
     emits: Vec<super::once::Emitted>,
+    /// The hosts of JS's components whose views went, for the core
+    /// ([`Runtime::take_ended`]).
+    ended: Vec<crate::NodeId>,
+    /// The hosts of JS's components that lost what they were placed in, for
+    /// the core ([`Runtime::take_displaced`]).
+    displaced: Vec<crate::NodeId>,
     /// Hosts with at least one event handler registered (the core keeps
     /// this in step with its handler lists; see
     /// [`super::Scope::has_listeners`]).
@@ -123,6 +129,26 @@ pub(crate) fn register_api<A: super::Api>(host: crate::NodeId, api: A) {
     });
 }
 
+/// Tells the core once the current owner, the view of the component JS made
+/// on `host`, goes ([`Runtime::take_ended`]).
+pub(super) fn report_end(host: crate::NodeId) {
+    cleanup(move || with_data(|d| d.ended.push(host)));
+}
+
+/// Tells the core once `place`, where the component JS made on `host` is
+/// placed, goes ([`Runtime::take_displaced`]), or its `view` does, when
+/// there is nothing left to tell.
+pub(super) fn report_displaced(host: crate::NodeId, view: Owner, place: Owner) {
+    if !place.is_live() {
+        return;
+    }
+    let (watch, ()) = super::create_root(|| {
+        cleanup(move || with_data(|d| d.displaced.push(host)));
+    });
+    watch.dispose_with(place);
+    watch.dispose_with(view);
+}
+
 /// The API of type `A` the component on `host` registered.
 pub(crate) fn api_of<A: super::Api>(host: crate::NodeId) -> Option<Rc<A>> {
     // What the running handler wrote reaches the component first.
@@ -167,7 +193,7 @@ pub(crate) fn has_listeners(host: crate::NodeId) -> bool {
     graph().data.listened.contains(&host)
 }
 
-thread_local! {
+crate::pooled_thread_local! {
     /// The graph entered on this thread ([`Runtime::enter`]).
     #[allow(
         clippy::missing_const_for_thread_local,
@@ -354,6 +380,20 @@ impl Runtime {
             .collect()
     }
 
+    /// The hosts of the components JS made whose views went since the last
+    /// call: with what they were placed in, or released.
+    pub(crate) fn take_ended(&self) -> Vec<crate::NodeId> {
+        let _entered = self.enter();
+        std::mem::take(&mut graph().data.ended)
+    }
+
+    /// The hosts of the components JS made that lost what they were placed
+    /// in since the last call, while their views stay.
+    pub(crate) fn take_displaced(&self) -> Vec<crate::NodeId> {
+        let _entered = self.enter();
+        std::mem::take(&mut graph().data.displaced)
+    }
+
     /// The events components emitted since the last call.
     pub(crate) fn take_emits(&self) -> Vec<super::once::Emitted> {
         let _entered = self.enter();
@@ -441,6 +481,14 @@ fn disposed_handle(running_disposed: bool, what: &str) -> ! {
 pub(crate) struct Node(Handle);
 
 impl Node {
+    /// Settles this memo before queued computations under the current owner
+    /// run. Used by a list cell before it builds its row's bindings.
+    pub(crate) fn before_children(self) {
+        if self.is_live() {
+            graph().prerequisite(self.0.id);
+        }
+    }
+
     /// Whether its owner is still live (it was not disposed).
     pub(crate) fn is_live(self) -> bool {
         self.0.live()
@@ -844,6 +892,23 @@ fn finish_signal_update(handle: Handle, value: Rc<dyn Any>) {
     }
 }
 
+/// Writes back the value [`Signal::update`] took out of its signal when the
+/// update returns, and when it unwinds: a panic in the update must not leave
+/// the signal empty for every later read. What the update changed before
+/// panicking stays and notifies.
+struct UpdateGuard<T: 'static> {
+    handle: Handle,
+    value: Option<Rc<T>>,
+}
+
+impl<T: 'static> Drop for UpdateGuard<T> {
+    fn drop(&mut self) {
+        if let Some(value) = self.value.take() {
+            finish_signal_update(self.handle, value);
+        }
+    }
+}
+
 impl<T: 'static> Signal<T> {
     /// The value (a clone), subscribing the running computation.
     #[track_caller]
@@ -893,15 +958,20 @@ impl<T: 'static> Signal<T> {
     #[track_caller]
     pub fn set(&self, value: T) {
         self.handle.expect("a signal");
+        #[cfg(debug_assertions)]
+        r::warn_write(Rust, self.handle.id, Some(std::panic::Location::caller()));
         write_signal(self.handle, value);
     }
 
     /// Writes `value`; false (and nothing written) once the signal's owner
     /// was disposed.
+    #[track_caller]
     pub fn try_set(&self, value: T) -> bool {
         if !self.handle.live() {
             return false;
         }
+        #[cfg(debug_assertions)]
+        r::warn_write(Rust, self.handle.id, Some(std::panic::Location::caller()));
         write_signal(self.handle, value)
     }
 
@@ -913,12 +983,19 @@ impl<T: 'static> Signal<T> {
     where
         T: Clone,
     {
+        #[cfg(debug_assertions)]
+        r::warn_write(Rust, self.handle.id, Some(std::panic::Location::caller()));
         let taken = take_signal_value(self.handle);
-        let mut shared = taken
+        let shared = taken
             .and_then(|v| v.downcast::<T>().ok())
             .expect("a signal holds its type");
-        f(Rc::make_mut(&mut shared));
-        finish_signal_update(self.handle, shared);
+        let mut update = UpdateGuard {
+            handle: self.handle,
+            value: Some(shared),
+        };
+        if let Some(value) = &mut update.value {
+            f(Rc::make_mut(value));
+        }
     }
 
     /// Its node.
@@ -1135,6 +1212,7 @@ impl<T: Clone + PartialEq + 'static> LinkedSignal<T> {
     }
 
     /// Sets the value until the function's sources change.
+    #[track_caller]
     pub fn set(&self, value: T) {
         let run = self.source.with_untracked(|(run, _)| *run);
         self.local.replace(Some((run, value)));
@@ -1142,6 +1220,7 @@ impl<T: Clone + PartialEq + 'static> LinkedSignal<T> {
     }
 
     /// Changes the value in place, until the function's sources change.
+    #[track_caller]
     pub fn update(&self, f: impl FnOnce(&mut T)) {
         let mut value = self.get_untracked();
         f(&mut value);
@@ -1152,12 +1231,13 @@ impl<T: Clone + PartialEq + 'static> LinkedSignal<T> {
 /// Runs `f` now and again whenever what it read changes, after the
 /// bindings of the change are updated (TS: `effect(fn)`). Owned by the
 /// current owner.
+#[track_caller]
 pub fn effect(f: impl Fn() + 'static) {
     let func: Func = Rc::new(move |_| {
         f();
         None
     });
-    make_effect(Kind::UserEffect, func);
+    make_effect(Kind::UserEffect, func, Some(std::panic::Location::caller()));
 }
 
 /// A binding: runs `f` now and again whenever what it read changes, before
@@ -1167,17 +1247,21 @@ pub(crate) fn render_effect(f: impl Fn() + 'static) {
         f();
         None
     });
-    make_effect(Kind::Effect, func);
+    make_effect(Kind::Effect, func, None);
 }
 
 #[inline(never)]
-fn make_effect(kind: Kind, func: Func) {
-    r::effect(Rust, kind, func, None);
+fn make_effect(kind: Kind, func: Func, at: Option<&'static std::panic::Location<'static>>) {
+    r::effect_at(Rust, kind, func, None, at);
 }
 
 /// Runs `f` before the current owner runs again or is disposed (TS:
-/// `cleanup(fn)`). With no owner it never runs; under an owner disposed
-/// while it ran ([`Owner::scope`]) it runs at once.
+/// `cleanup(fn)`). It still reads and writes the signals and [`Stored`]
+/// values the owner made, which go after it, and reads its memos' last
+/// values. Nothing follows such a write any more: no memo of the owner (so
+/// not the value of its [`linked_signal`]) and nothing outside it. With no
+/// owner it never runs; under an owner disposed while it ran
+/// ([`Owner::scope`]) it runs at once.
 pub fn cleanup(f: impl FnOnce() + 'static) {
     cleanup_boxed(Box::new(f));
 }
@@ -1346,6 +1430,11 @@ fn use_context_any(ty: TypeId) -> Option<Rc<dyn Any>> {
     None
 }
 
+/// The innermost context an owner sees ([`Owner::context_mark`]): its
+/// address, which stays that context's while an owner that sees it lives.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) struct ContextMark(usize);
+
 /// Provides on the current owner what `caller` sees and the current owner
 /// does not: the frames of the types it has no value of, the nearest of
 /// each. A component placed away from the code that built its element
@@ -1467,6 +1556,16 @@ impl Owner {
         parent.0.map(|_| parent)
     }
 
+    /// Names the context this owner sees: two live owners have the same mark
+    /// when neither sees anything provided that the other does not.
+    pub(crate) fn context_mark(&self) -> ContextMark {
+        ContextMark(
+            graph()
+                .context_of(self.graph_id())
+                .map_or(0, |frame| Rc::as_ptr(&frame).addr()),
+        )
+    }
+
     /// Whether it is still live (not disposed).
     pub fn is_live(&self) -> bool {
         self.0.is_some_and(|h| h.live() && !graph().disposed(h.id))
@@ -1521,7 +1620,8 @@ impl Owner {
         }
     }
 
-    /// Disposes it: what was made under it, its cleanups first.
+    /// Disposes it: what was made under it, the last made first, then its
+    /// cleanups run, which still read and write its values ([`cleanup`]).
     pub fn dispose(&self) {
         if let Some(h) = self.0
             && h.live()
@@ -1763,7 +1863,7 @@ impl IntoReactive<String> for &String {
         Reactive::Static(self.clone())
     }
 }
-static_reactive!(super::SharedString: super::SharedString, String, &'static str);
+static_reactive!(super::SharedString: super::SharedString, String, &'static str, crate::FontFeatureSettings);
 
 /// A string where an optional one goes (`.app_class("text-sm")`).
 macro_rules! some_shared_string {
