@@ -146,7 +146,7 @@ impl Runtime {
             800..=807 => self.resources.call(op, args),
             900..=906 => self.standard.call(op, args),
             700..=702 => self.gestures.call(&self.bindings, op, args),
-            313..=317 | 319 => self.dom.call(op, args),
+            313..=317 => self.dom.call(op, args),
             600..=606 => canvas::call(&self.bindings, op, args),
             500..=507 => self.animation.call(&self.bindings, op, args),
             450..=451 => keymap::call(&self.bindings, op, args),

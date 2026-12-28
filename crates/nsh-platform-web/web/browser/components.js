@@ -57,9 +57,7 @@ export function createComponents(invoke, values, reactive, dom, wake) {
       reactive.cleanup(() => write(316, [node, false]));
     }
     const disposeRender = entry => { write(306, [node, entry.holder]); entry.dispose(); };
-    // The component ends with the owner it is made under (a row or branch that goes), as on QuickJS: the browser
-    // frees its node only when it collects it, which may be much later or never while JS holds it (a `ref`).
-    reactive.cleanup(() => { for (const entries of state.renders.values()) for (const entry of entries.values()) disposeRender(entry); state.renders.clear(); write(319, [node]); });
+    reactive.cleanup(() => { for (const entries of state.renders.values()) for (const entry of entries.values()) disposeRender(entry); state.renders.clear(); });
     let anchor = null;
     for (const prop of spec.props) {
       if (prop.kind !== "slot" || !(prop.name in props)) continue;

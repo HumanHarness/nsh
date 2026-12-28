@@ -96,5 +96,5 @@ test("each write of a component wakes the engine", () => {
 
   log.length = 0;
   for (const fn of cleanups) fn();
-  assert.deepEqual(log, [316, "wake", 319, "wake"]);
+  assert.deepEqual(log, [316, "wake"]);
 });

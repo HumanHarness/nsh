@@ -47,3 +47,14 @@ test("a toolbar whose first button went takes the focus on the next", async () =
   await app.press("id:focus");
   await app.waitFor("Focused: second");
 });
+
+test("a panel taken away leaves its group, and is one of it again once back", async () => {
+  const app = await open("./Panels.tsx", { platform: "macos", width: 800, height: 600 });
+  await app.waitUntil(() => app.count("role:adjustable") === 2);
+  await app.press("id:toggle");
+  await app.waitUntil(() => app.count("role:adjustable") === 1);
+  await app.drag("label:Resize", { x: 50, y: 0 });
+  await app.waitUntil(() => app.texts().some((t) => /^Sizes: \d+ \d+$/.test(t)));
+  await app.press("id:toggle");
+  await app.waitUntil(() => app.count("role:adjustable") === 2);
+});

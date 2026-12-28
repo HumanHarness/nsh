@@ -28,7 +28,10 @@
 //!   decided and the drag going on) that each `ResizablePanel` below it
 //!   registers with as it is made, reports its props to (an effect:
 //!   `size`, `minSize`, `maxSize`, `fixed`, `visible`) and its frame to
-//!   (`on_layout`), and leaves when it goes. The panels are the group's
+//!   (`on_layout`), and leaves when it goes. A panel JS removes lives on
+//!   while JS holds its node, so the group also watches which panels are in
+//!   the tree (`watch_placement`): one that is not takes no space and has
+//!   no handle until it is back. The panels are the group's
 //!   direct children, so their frames are in the group's coordinates and
 //!   give their order: the visible panels as they are laid out, left to
 //!   right or top to bottom (those not laid out yet last), whatever order

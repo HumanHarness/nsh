@@ -9,7 +9,7 @@ use std::{
 
 use nsh_core::{
     AccessibilityActionDef, AccessibilityValue,
-    element::{Style, StyleRefinement},
+    element::{OrderWatch, Style, StyleRefinement, watch_placement},
     geometry::{Along, Axis, Bounds},
     platform::Os,
     prelude::*,
@@ -409,10 +409,8 @@ pub fn ResizablePanel(
         visible: props.visible.get(),
     };
     let emit: Rc<dyn Fn(Points)> = Rc::new(move |size| cx.emit(ResizablePanelEvent::Resize(size)));
-    {
-        let first = untracked(read);
-        group.model.borrow_mut().register(id, first, emit);
-    }
+    let panel_ref = element_ref();
+    group.register(id, panel_ref, untracked(read), emit);
     {
         let group = group.clone();
         let notified = Cell::new(false);
@@ -429,9 +427,8 @@ pub fn ResizablePanel(
         });
     }
     {
-        // The group may go first: then there is nothing to tell.
         let group = group.clone();
-        cleanup(move || group.edit_if_live(|m| m.unregister(id)));
+        cleanup(move || group.unregister(id));
     }
     let flex = {
         let group = group.clone();
@@ -441,6 +438,7 @@ pub fn ResizablePanel(
         })
     };
     view()
+        .element_ref(&panel_ref)
         .style_with(move |s| flex.get().apply(s))
         .on_layout(move |frame: &Bounds<Points>| group.edit(|m| m.set_frame(id, *frame)))
         .child(props.children)
@@ -457,25 +455,65 @@ pub fn ResizablePanel(
 #[derive(Clone, Copy)]
 pub(crate) struct ShowHandles(pub(crate) bool);
 
-/// What a group's panels and handles share: its model and the signal
-/// that tells them it changed.
+/// What a group's panels and handles share: its model, the signal that
+/// tells them it changed, and the watch of its panels' views.
 #[derive(Clone)]
 struct GroupContext {
     model: Rc<RefCell<Model>>,
     tick: Signal<u64>,
     next: Rc<std::cell::Cell<u64>>,
+    /// Each panel's id and view, for `placement`.
+    views: Rc<RefCell<Vec<(u64, ElementRef)>>>,
+    /// Tells the model which panels are out of the tree.
+    placement: Rc<OrderWatch>,
 }
 
 impl GroupContext {
+    /// A group's context, made in its component: the watch is its owner's.
     fn new(axis: Axis) -> Self {
+        let model = Rc::new(RefCell::new(Model {
+            axis,
+            ..Model::default()
+        }));
+        let tick = signal(0_u64);
+        let views = Rc::<RefCell<Vec<(u64, ElementRef)>>>::default();
+        let placement = {
+            let (watched, views, model) = (views.clone(), views.clone(), model.clone());
+            watch_placement(
+                move || watched.borrow().iter().map(|(_, view)| *view).collect(),
+                move |_, away| {
+                    let mut changed = false;
+                    for (&(id, _), &away) in views.borrow().iter().zip(away) {
+                        changed |= model.borrow_mut().set_away(id, away);
+                    }
+                    if changed {
+                        untracked(|| tick.update(|t| *t = t.wrapping_add(1)));
+                    }
+                    changed
+                },
+            )
+        };
         Self {
-            model: Rc::new(RefCell::new(Model {
-                axis,
-                ..Model::default()
-            })),
-            tick: signal(0),
+            model,
+            tick,
             next: Rc::default(),
+            views,
+            placement: Rc::new(placement),
         }
+    }
+
+    /// Adds panel `id`, whose view takes `view`.
+    fn register(&self, id: u64, view: ElementRef, props: PanelProps, emit: Rc<dyn Fn(Points)>) {
+        self.model.borrow_mut().register(id, props, emit);
+        self.views.borrow_mut().push((id, view));
+        self.placement.invalidate();
+    }
+
+    /// Forgets panel `id`, as its component ends.
+    fn unregister(&self, id: u64) {
+        self.views.borrow_mut().retain(|(panel, _)| *panel != id);
+        // The group may go first: then there is nothing to tell.
+        self.edit_if_live(|m| m.unregister(id));
     }
 
     /// A new panel's id.
@@ -549,10 +587,19 @@ struct Entry {
     /// The size the user gave it (a drag, a screen reader's step), until
     /// the app gives it another `size`.
     dragged: Option<Points>,
+    /// Its view is out of the tree: JS removed it and still holds it (a
+    /// `ref`, a cached element, or a node not collected yet), and may put
+    /// it back.
+    away: bool,
     emit: Rc<dyn Fn(Points)>,
 }
 
 impl Entry {
+    /// Whether it takes part in the layout.
+    fn shown(&self) -> bool {
+        self.props.visible && !self.away
+    }
+
     /// The size it wants: the user's, else the app's; `None`: it takes
     /// its share of the rest.
     fn wanted(&self) -> Option<Points> {
@@ -626,7 +673,7 @@ impl LayoutSummary {
         let mut gaps = Points::ZERO;
         let mut prev_frame: Option<Bounds<Points>> = None;
         let mut summary = Self::default();
-        for entry in entries.iter().take_while(|e| e.props.visible) {
+        for entry in entries.iter().take_while(|e| e.shown()) {
             summary.visible += 1;
             total += entry.props.range().start;
             // The app's gaps between the panels are not theirs to share.
@@ -663,7 +710,8 @@ struct PendingReset {
 /// wants, and only the user's drags and steps (or the app's `size`) do.
 struct Model {
     axis: Axis,
-    /// Visible panels in layout order, followed by the hidden panels.
+    /// Visible panels in layout order, followed by the hidden panels and
+    /// those out of the tree.
     entries: Vec<Entry>,
     /// The sizes a drag or a step decided, until the panels are laid out
     /// at them (their frames come back a frame later).
@@ -704,6 +752,7 @@ impl Model {
             props,
             frame: None,
             dragged: None,
+            away: false,
             emit,
         });
         self.sync();
@@ -712,6 +761,17 @@ impl Model {
     fn unregister(&mut self, id: u64) {
         self.entries.retain(|e| e.id != id);
         self.sync();
+    }
+
+    /// Whether panel `id`'s view is out of the tree. One that is counts as
+    /// hidden, until it is back. Returns whether that changed.
+    fn set_away(&mut self, id: u64, away: bool) -> bool {
+        match self.entry_mut(id) {
+            Some(entry) if entry.away != away => entry.away = away,
+            _ => return false,
+        }
+        self.sync();
+        true
     }
 
     /// The app's props of panel `id`: a new `size` is what it wants from
@@ -797,7 +857,7 @@ impl Model {
                 .filter(|f| f.size.along(axis) > Points::ZERO)
                 .map(|f| f.origin.along(axis))
         };
-        let compare = |a: &Entry, b: &Entry| match (a.props.visible, b.props.visible) {
+        let compare = |a: &Entry, b: &Entry| match (a.shown(), b.shown()) {
             (true, true) => match (start(a), start(b)) {
                 (Some(x), Some(y)) => x.partial_cmp(&y).unwrap_or(Ordering::Equal),
                 (Some(_), None) => Ordering::Less,

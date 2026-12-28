@@ -149,11 +149,7 @@ impl<M: TextEngine> Core<M> {
         if !self.detached_parents.is_empty()
             && !matches!(
                 op,
-                Op::Remove { .. }
-                    | Op::Release { .. }
-                    | Op::EndComponent { .. }
-                    | Op::Create { .. }
-                    | Op::CreateText { .. }
+                Op::Remove { .. } | Op::Release { .. } | Op::Create { .. } | Op::CreateText { .. }
             )
         {
             self.flush_detached_all();
@@ -253,11 +249,7 @@ impl<M: TextEngine> Core<M> {
         if !self.detached_parents.is_empty()
             && !matches!(
                 op,
-                Op::Remove { .. }
-                    | Op::Release { .. }
-                    | Op::EndComponent { .. }
-                    | Op::Create { .. }
-                    | Op::CreateText { .. }
+                Op::Remove { .. } | Op::Release { .. } | Op::Create { .. } | Op::CreateText { .. }
             )
         {
             self.flush_detached_all();
@@ -358,10 +350,6 @@ impl<M: TextEngine> Core<M> {
             }
             Op::SetListened { host, listened } => {
                 self.components.runtime.set_listened(host, listened);
-                Ok(())
-            }
-            Op::EndComponent { host } => {
-                self.release_instance(host);
                 Ok(())
             }
             Op::Listen { id, event, enabled } => {

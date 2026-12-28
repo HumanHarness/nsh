@@ -608,16 +608,6 @@ impl Dom {
     }
     pub(super) fn call(&self, op: u32, args: &Args) -> Result<Value, PropError> {
         match op {
-            // The owner a Rust component's host was made under ended
-            // (`components.js`): the component ends with it.
-            319 => {
-                let host = Self::id(args.index(0)?)?;
-                self.bindings
-                    .ops
-                    .borrow_mut()
-                    .push(Op::EndComponent { host });
-                Ok(Value(0))
-            }
             315 => {
                 let id = Self::id(args.index(0)?)?;
                 let call = args.index(2)?.as_number().unwrap_or(0.0) as u32;
