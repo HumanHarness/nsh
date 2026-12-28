@@ -813,6 +813,15 @@ impl FrameTarget {
         }
     }
 
+    /// Probe (#3145): where each texture is.
+    pub(crate) fn probe(&self) -> String {
+        #[cfg(windows)]
+        if let Some(s) = &self.surfaces {
+            return s.probe();
+        }
+        String::new()
+    }
+
     /// Whether a frame is on its way back from the GPU.
     pub(crate) fn pending(&self) -> bool {
         #[cfg(any(target_vendor = "apple", windows))]

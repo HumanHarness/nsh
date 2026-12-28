@@ -297,6 +297,12 @@ impl Default for Lag {
     }
 }
 
+/// Probe (#3145): milliseconds on one clock for every line.
+pub fn probe_ms() -> f64 {
+    static START: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+    START.get_or_init(Instant::now).elapsed().as_secs_f64() * 1e3
+}
+
 /// The most display frames [`Lag`] counts: a frame shown later than that
 /// was held up (a stall), not a sign of how long the next will take.
 const MAX_LAG: u32 = 4;
@@ -803,6 +809,8 @@ impl GpuViews {
     /// draws again (`f(id)`).
     pub fn tick(&mut self, mut f: impl FnMut(NodeId)) {
         let display = self.display.take();
+        let probe_at = probe_ms();
+        let mut probe_new = 0;
         // Collect first: a collected frame frees its read-back buffer, so the
         // frame asked for below has one to render into instead of being
         // skipped while the GPU is only one frame ahead.
@@ -830,6 +838,7 @@ impl GpuViews {
                     }
                 };
                 if changed {
+                    probe_new += 1;
                     f(id);
                 }
             }
@@ -841,6 +850,14 @@ impl GpuViews {
         }
         if asked {
             self.send(Command::Frame(display));
+        }
+        if asked || probe_new > 0 {
+            log::info!(
+                target: "moga_native::stage",
+                "probe tick {probe_at:.2} n={} new={probe_new} asked={asked} took={:.2}",
+                display.map_or(0, |d| d.n),
+                probe_ms() - probe_at
+            );
         }
     }
 
@@ -1696,9 +1713,11 @@ fn render(
         let frames = &mut shared.target;
         let Some(target_format) = frames.surface_format(&device.device, format, width, height)
         else {
+            log::info!(target: "moga_native::stage", "probe skip {:.2} n={} {}", probe_ms(), display.map_or(0, |d| d.n), frames.probe());
             return false;
         };
         let Some(destination) = frames.destination(&device.device, format, width, height) else {
+            log::info!(target: "moga_native::stage", "probe skip {:.2} n={} no destination", probe_ms(), display.map_or(0, |d| d.n));
             return false;
         };
         (
@@ -1738,7 +1757,9 @@ fn render(
         parts = parts.keepable();
     }
     let mut gpu_frame = GpuFrame::new(parts);
+    let probe_at = probe_ms();
     let rendered = view.call("render", |r| r.render(&mut gpu_frame));
+    let probe_took = probe_ms() - probe_at;
     let on_gpu_done = gpu_frame.take_on_gpu_done();
     let kept = gpu_frame.kept();
     if rendered.is_none() {
@@ -1753,6 +1774,12 @@ fn render(
     }
     // Kept: the frame on screen stays, nothing is submitted, and there is
     // no new frame to show.
+    log::info!(
+        target: "moga_native::stage",
+        "probe render {probe_at:.2} n={} lag={} kept={kept} took={probe_took:.2}",
+        display.map_or(0, |d| d.n),
+        lag.0
+    );
     let shown = !kept && {
         submit(device, view, destination, encoder, display);
         present(device, view, destination, display)

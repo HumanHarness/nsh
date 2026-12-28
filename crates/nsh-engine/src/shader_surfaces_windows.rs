@@ -259,6 +259,23 @@ impl Surfaces {
         true
     }
 
+    /// Probe (#3145): the fence's value, and each slot's state (0 idle,
+    /// 1 rendering, 2 done, 3 shown) and the value it waits for.
+    pub(crate) fn probe(&self) -> String {
+        // SAFETY: a plain query on the live fence.
+        let done = (self.fence.as_ref()).map_or(0, |f| unsafe { f.fence.GetCompletedValue() });
+        let slots: Vec<String> = (self.slots.iter())
+            .map(|s| {
+                format!(
+                    "{}:{}",
+                    s.state.load(Ordering::Acquire),
+                    s.released.load(Ordering::Acquire)
+                )
+            })
+            .collect();
+        format!("fence={done} slots={}", slots.join(","))
+    }
+
     /// Whether a frame is on its way: rendering, or done and not shown.
     pub(crate) fn pending(&self) -> bool {
         self.slots.iter().any(|s| {

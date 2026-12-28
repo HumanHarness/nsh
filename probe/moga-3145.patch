@@ -1,0 +1,20 @@
+diff --git a/studio/ext/moga-native/src/stage.rs b/studio/ext/moga-native/src/stage.rs
+index 4c3a94939..f5d5cb2bb 100644
+--- a/studio/ext/moga-native/src/stage.rs
++++ b/studio/ext/moga-native/src/stage.rs
+@@ -2766,6 +2766,15 @@ impl GpuRenderer for Stage {
+                 let gap = begun.saturating_duration_since(at).as_secs_f64();
+                 let cost = if self.behind { took.max(gap) } else { took };
+                 self.costs.observe(kept, cost, fps);
++                log::info!(
++                    "probe cost film={was} next={film} gap={:.2} took={:.2} kept={kept} behind={} pace={:.3} t={t:.4} until_shown={:.2} refresh={:.2}",
++                    gap * 1e3,
++                    took * 1e3,
++                    self.behind,
++                    self.playback.pace(),
++                    shown_at.saturating_duration_since(begun).as_secs_f64() * 1e3,
++                    self.refresh.as_secs_f64() * 1e3
++                );
+                 // a frame that took longer than its time played slow, and so did one the whole film was slowed for: then
+                 // none falls behind, and the CPU's part says nothing of the GPU's
+                 let slow = self.slowed || cost > 1.0 / fps;
