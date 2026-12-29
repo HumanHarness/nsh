@@ -734,6 +734,55 @@ pub(crate) fn same_origin(page: Option<&str>, url: &str) -> bool {
     ParsedUrl::parse(url).is_ok_and(|u| u.same_origin(&page))
 }
 
+/// Where Windows keeps an app's URL schemes, file types and folder verb
+/// under `HKEY_CURRENT_USER`: `nsh-platform-windows` writes these keys, and
+/// `nsh package`'s uninstaller removes them. Not public API.
+#[doc(hidden)]
+pub mod windows_registry {
+    /// The command under a scheme's or a file type's key.
+    pub const OPEN_COMMAND: &str = "shell\\open\\command";
+    /// The command under the folder verb's key.
+    pub const VERB_COMMAND: &str = "command";
+
+    /// `id` with only characters safe in key and kernel object names.
+    pub fn sanitize(id: &str) -> String {
+        id.chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || c == '.' || c == '-' {
+                    c
+                } else {
+                    '_'
+                }
+            })
+            .collect()
+    }
+
+    /// The key of the URL scheme `scheme`.
+    pub fn scheme_key(scheme: &str) -> String {
+        format!("Software\\Classes\\{scheme}")
+    }
+
+    /// The ProgID of the file type at `index` of those the app `id` names.
+    pub fn prog_id(id: &str, index: usize) -> String {
+        format!("{}.{}", sanitize(id), index + 1)
+    }
+
+    /// The key of a ProgID.
+    pub fn prog_id_key(prog_id: &str) -> String {
+        format!("Software\\Classes\\{prog_id}")
+    }
+
+    /// The key listing the ProgIDs that open files with `extension`.
+    pub fn open_with_key(extension: &str) -> String {
+        format!("Software\\Classes\\.{extension}\\OpenWithProgids")
+    }
+
+    /// The key of the app `id`'s verb on folders' context menu.
+    pub fn folder_verb_key(id: &str) -> String {
+        format!("Software\\Classes\\Directory\\shell\\{}", sanitize(id))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -324,7 +324,9 @@ pub(crate) fn package(
 /// The uninstaller removes the app's login item (`Application.setLoginItem`:
 /// the value of the user's `Run` key named by the app's id) when it starts
 /// this installation's executable, and the app's notification registration
-/// (its AppUserModelID and toast activator keys), and what `nsh.json`
+/// (its AppUserModelID and toast activator keys), its URL schemes, file
+/// types and folder verb where they open this installation's executable, and
+/// what `nsh.json`
 /// `windows.removeOnUninstall` names of the app's data directory
 /// ([`uninstall_removes`]).
 fn installer(
@@ -356,6 +358,8 @@ fn installer(
             .then(|| icon_rel.to_string_lossy().replace('/', "\\")),
         arch,
         removes: uninstall_removes(config, id),
+        schemes: config.app_links().schemes().to_vec(),
+        file_types: config.file_types(),
     });
     fs::write(script_path, script).with_context(|| format!("write {}", script_path.display()))?;
     let Some(iscc) = find_iscc() else {
@@ -484,6 +488,10 @@ struct InnoApp<'a> {
     /// What the uninstaller deletes besides the installation, as Inno
     /// Setup names it ([`uninstall_removes`]): written as is.
     removes: Vec<String>,
+    /// The URL schemes the app registers as it starts.
+    schemes: Vec<String>,
+    /// The file types the app registers as it starts.
+    file_types: Vec<nsh_core::file_type::FileType>,
 }
 
 /// The Inno Setup script of `app`.
@@ -604,9 +612,31 @@ fn inno_script(app: &InnoApp<'_>) -> String {
         "    Delete(Result, 1, 4);\n",
         "end;\n\n",
     ));
+    // The value as written or expanded names it: `RegQueryStringValue` does
+    // not say whether it read a `REG_SZ` value, which the app reads as
+    // written (and writes), or a `REG_EXPAND_SZ` one, which the app expands.
+    // So a value of either type is removed when either reading names this
+    // installation; the app itself tells the two apart.
+    s.push_str(concat!(
+        "function NshStarts(Command, Exe: String): Boolean;\nbegin\n",
+        "  Result := (CompareText(NshProgram(Command), Exe) = 0)\n",
+        "    or (CompareText(NshProgram(NshExpand(Command)), Exe) = 0);\n",
+        "end;\n\n",
+    ));
+    s.push_str(concat!(
+        "function NshForget(Key, CommandKey, Exe: String): Boolean;\n",
+        "var\n  Command: String;\nbegin\n",
+        "  Result := RegQueryStringValue(HKEY_CURRENT_USER, Key + '\\' + CommandKey, '', Command)\n",
+        "    and NshStarts(Command, Exe);\n",
+        "  if Result then\n    RegDeleteKeyIncludingSubkeys(HKEY_CURRENT_USER, Key);\n",
+        "end;\n\n",
+    ));
     s.push_str("procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);\n");
     s.push_str("var\n  Command, Exe: String;\nbegin\n");
     s.push_str("  if CurUninstallStep <> usUninstall then\n    Exit;\n");
+    s.push_str(&format!(
+        "  Exe := ExpandConstant('{{app}}') + '\\{exe}';\n"
+    ));
     // The notification registration goes too (`nsh-platform-windows`'
     // `notifications.rs` writes it, `--nsh-unregister` removes the same
     // keys): otherwise Settings keeps listing the app and pressing an old
@@ -623,20 +653,43 @@ fn inno_script(app: &InnoApp<'_>) -> String {
             ));
         }
     }
+    // What `nsh-platform-windows`' `linking.rs` writes goes where it opens
+    // this installation's executable; a copy elsewhere keeps its own. The
+    // folder verb is looked for whatever the types are: the app removes the
+    // one of an earlier version only when it next starts.
+    {
+        use nsh_core::url_scheme::windows_registry::{
+            OPEN_COMMAND, VERB_COMMAND, folder_verb_key, open_with_key, prog_id, prog_id_key,
+            scheme_key,
+        };
+        for scheme in &app.schemes {
+            s.push_str(&format!(
+                "  NshForget('{}', '{OPEN_COMMAND}', Exe);\n",
+                pascal(&scheme_key(scheme))
+            ));
+        }
+        s.push_str(&format!(
+            "  NshForget('{}', '{VERB_COMMAND}', Exe);\n",
+            pascal(&folder_verb_key(app.id))
+        ));
+        for (n, file_type) in app.file_types.iter().enumerate() {
+            let prog_id = prog_id(app.id, n);
+            s.push_str(&format!(
+                "  if NshForget('{}', '{OPEN_COMMAND}', Exe) then\n  begin\n",
+                pascal(&prog_id_key(&prog_id))
+            ));
+            for extension in &file_type.extensions {
+                s.push_str(&format!(
+                    "    RegDeleteValue(HKEY_CURRENT_USER, '{}', '{}');\n",
+                    pascal(&open_with_key(extension)),
+                    pascal(&prog_id)
+                ));
+            }
+            s.push_str("  end;\n");
+        }
+    }
     s.push_str(&format!(
-        "  if not RegQueryStringValue(HKEY_CURRENT_USER, '{run}', '{id}', Command) then\n    Exit;\n"
-    ));
-    s.push_str(&format!(
-        "  Exe := ExpandConstant('{{app}}') + '\\{exe}';\n"
-    ));
-    // The value as written or expanded names it: `RegQueryStringValue` does
-    // not say whether it read a `REG_SZ` value, which the app reads as
-    // written (and writes), or a `REG_EXPAND_SZ` one, which the app expands.
-    // So a value of either type is removed when either reading names this
-    // installation; the app itself tells the two apart.
-    s.push_str(concat!(
-        "  if (CompareText(NshProgram(Command), Exe) = 0)\n",
-        "    or (CompareText(NshProgram(NshExpand(Command)), Exe) = 0) then\n",
+        "  if RegQueryStringValue(HKEY_CURRENT_USER, '{run}', '{id}', Command)\n    and NshStarts(Command, Exe) then\n"
     ));
     s.push_str(&format!(
         "    RegDeleteValue(HKEY_CURRENT_USER, '{run}', '{id}');\nend;\n"
@@ -1273,6 +1326,8 @@ mod tests {
             icon: None,
             arch: "x64",
             removes: Vec::new(),
+            schemes: Vec::new(),
+            file_types: Vec::new(),
         });
         assert!(script.contains("AppId=com.example.hopper\n"));
         assert!(script.contains("AppName=Hopper {{Lab}\n"));
@@ -1298,6 +1353,8 @@ mod tests {
             icon: None,
             arch: "arm64",
             removes: Vec::new(),
+            schemes: Vec::new(),
+            file_types: Vec::new(),
         });
         assert!(script.contains("ArchitecturesAllowed=arm64\n"));
         assert!(script.contains("ArchitecturesInstallIn64BitMode=arm64\n"));
@@ -1316,6 +1373,8 @@ mod tests {
             icon: None,
             arch: "x64",
             removes: Vec::new(),
+            schemes: Vec::new(),
+            file_types: Vec::new(),
         });
         assert!(script.contains("AppName=My?App\n"));
         assert!(script.contains("UninstallDisplayName=My?App\n"));
@@ -1337,6 +1396,8 @@ mod tests {
             icon: None,
             arch: "x64",
             removes: Vec::new(),
+            schemes: Vec::new(),
+            file_types: Vec::new(),
         });
         let install_delete_start = script
             .find("\n[InstallDelete]\n")
@@ -1420,6 +1481,8 @@ mod tests {
             icon: None,
             arch: "x64",
             removes: vec![r"{userappdata}\com.example.hopper\engine".into()],
+            schemes: Vec::new(),
+            file_types: Vec::new(),
         });
         assert!(script.contains("\n[UninstallDelete]\nType: filesandordirs; Name: \"{userappdata}\\com.example.hopper\\engine\"\n"), "{script}");
     }
@@ -1436,6 +1499,8 @@ mod tests {
             icon: None,
             arch: "x64",
             removes: Vec::new(),
+            schemes: Vec::new(),
+            file_types: Vec::new(),
         });
         let code = &script[script.find("\n[Code]\n").expect("a [Code] section")..];
         let class = nsh_core::notifications::windows_registry::class_key("com.example.o'hare");
@@ -1453,6 +1518,48 @@ mod tests {
     }
 
     #[test]
+    fn uninstalling_removes_the_links_and_file_types_that_open_this_installation() {
+        let script = inno_script(&InnoApp {
+            name: "Hopper",
+            id: "com.example.o'hare",
+            version: "1.0.0",
+            source: "Hopper",
+            exe: "Hopper.exe",
+            setup: "Hopper-setup",
+            icon: None,
+            arch: "x64",
+            removes: Vec::new(),
+            schemes: vec!["hopper".into()],
+            file_types: nsh_core::file_type::file_types_from_json(&serde_json::json!([
+                { "name": "Video", "extensions": ["mp4", "mov"] }
+            ])),
+        });
+        let code = &script[script.find("\n[Code]\n").expect("a [Code] section")..];
+        // Each only when its command starts the executable being removed.
+        assert!(code.contains(concat!(
+            "    and NshStarts(Command, Exe);\n",
+            "  if Result then\n",
+            "    RegDeleteKeyIncludingSubkeys(HKEY_CURRENT_USER, Key);\n",
+        )));
+        let step = &code[code.find("procedure CurUninstallStepChanged").unwrap()..];
+        for lines in [
+            "  NshForget('Software\\Classes\\hopper', 'shell\\open\\command', Exe);\n",
+            "  NshForget('Software\\Classes\\Directory\\shell\\com.example.o_hare', 'command', Exe);\n",
+            concat!(
+                "  if NshForget('Software\\Classes\\com.example.o_hare.1', 'shell\\open\\command', Exe) then\n",
+                "  begin\n",
+                "    RegDeleteValue(HKEY_CURRENT_USER, 'Software\\Classes\\.mp4\\OpenWithProgids', 'com.example.o_hare.1');\n",
+                "    RegDeleteValue(HKEY_CURRENT_USER, 'Software\\Classes\\.mov\\OpenWithProgids', 'com.example.o_hare.1');\n",
+                "  end;\n",
+            ),
+        ] {
+            assert!(step.contains(lines), "{lines}\n{step}");
+        }
+        // The executable is known before anything is compared with it.
+        assert!(step.find("  Exe := ").unwrap() < step.find("NshForget(").unwrap());
+    }
+
+    #[test]
     fn uninstalling_removes_the_login_item_that_starts_this_installation() {
         let script = inno_script(&InnoApp {
             name: "O'Hare {Lab}",
@@ -1464,6 +1571,8 @@ mod tests {
             icon: None,
             arch: "x64",
             removes: Vec::new(),
+            schemes: Vec::new(),
+            file_types: Vec::new(),
         });
         let code = &script[script.find("\n[Code]\n").expect("a [Code] section")..];
         let run = r"Software\Microsoft\Windows\CurrentVersion\Run";
@@ -1487,8 +1596,9 @@ mod tests {
             r"    Result := '\' + Copy(Result, 8, Length(Result))",
             r"  else if Copy(Result, 1, 4) = '\\?\' then",
             r"  Exe := ExpandConstant('{app}') + '\O''Hare {Lab}.exe';",
-            "  if (CompareText(NshProgram(Command), Exe) = 0)",
-            "    or (CompareText(NshProgram(NshExpand(Command)), Exe) = 0) then",
+            "  Result := (CompareText(NshProgram(Command), Exe) = 0)",
+            "    or (CompareText(NshProgram(NshExpand(Command)), Exe) = 0);",
+            "    and NshStarts(Command, Exe) then",
         ] {
             assert!(code.contains(line), "{line}\n{code}");
         }

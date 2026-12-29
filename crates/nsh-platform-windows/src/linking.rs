@@ -40,7 +40,14 @@ use std::{
     rc::{Rc, Weak},
 };
 
-use nsh_core::{EventKind, EventPayload, PayloadValue, ROOT_ID, file_type::FileType};
+use nsh_core::{
+    EventKind, EventPayload, PayloadValue, ROOT_ID,
+    file_type::FileType,
+    url_scheme::windows_registry::{
+        OPEN_COMMAND, VERB_COMMAND, folder_verb_key, open_with_key, prog_id, prog_id_key, sanitize,
+        scheme_key,
+    },
+};
 use nsh_engine::EngineControl;
 use windows::{
     Win32::{
@@ -414,19 +421,6 @@ fn property(id: &str) -> HSTRING {
     HSTRING::from(format!("nsh.app.{}", sanitize(id)))
 }
 
-/// `id` with only characters safe in kernel object and property names.
-fn sanitize(id: &str) -> String {
-    id.chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() || c == '.' || c == '-' {
-                c
-            } else {
-                '_'
-            }
-        })
-        .collect()
-}
-
 /// Whether `arg` is a URL of one of `schemes` (compared ignoring case, as
 /// schemes are).
 fn matches(arg: &str, schemes: &[String]) -> bool {
@@ -445,8 +439,8 @@ fn matches(arg: &str, schemes: &[String]) -> bool {
 /// copy holding it ([`crate::copies`]).
 fn register(id: &str, scheme: &str, name: &str) -> Result<()> {
     let exe = std::env::current_exe().map_err(|_| windows::core::Error::from_thread())?;
-    let key = format!("Software\\Classes\\{scheme}");
-    let command_key = format!("{key}\\shell\\open\\command");
+    let key = scheme_key(scheme);
+    let command_key = format!("{key}\\{OPEN_COMMAND}");
     let command = format!("\"{}\" \"%1\"", exe.display());
     let current = read_value(&command_key);
     if current.as_deref() == Some(command.as_str())
@@ -476,16 +470,12 @@ fn register_file_types(id: &str, file_types: &[FileType]) -> Result<()> {
     let exe = std::env::current_exe().map_err(|_| windows::core::Error::from_thread())?;
     let command = format!("\"{}\" \"%1\"", exe.display());
     for (n, file_type) in file_types.iter().enumerate() {
-        let prog_id = format!("{}.{}", sanitize(id), n + 1);
-        let key = format!("Software\\Classes\\{prog_id}");
-        let command_key = format!("{key}\\shell\\open\\command");
+        let prog_id = prog_id(id, n);
+        let key = prog_id_key(&prog_id);
+        let command_key = format!("{key}\\{OPEN_COMMAND}");
         // Cheap and idempotent: an extension added since is listed too.
         for extension in &file_type.extensions {
-            set_value(
-                &format!("Software\\Classes\\.{extension}\\OpenWithProgids"),
-                Some(&prog_id),
-                "",
-            )?;
+            set_value(&open_with_key(extension), Some(&prog_id), "")?;
         }
         let current = read_value(&command_key);
         if current.as_deref() == Some(command.as_str())
@@ -504,11 +494,6 @@ fn register_file_types(id: &str, file_types: &[FileType]) -> Result<()> {
     Ok(())
 }
 
-/// The key of the app `id`'s verb on folders' context menu.
-fn folder_verb_key(id: &str) -> String {
-    format!("Software\\Classes\\Directory\\shell\\{}", sanitize(id))
-}
-
 /// Adds "Open with <name>" to folders' context menu in Explorer
 /// (`Directory\shell\<id>`), running this executable with the folder, when
 /// one of `file_types` is folders ([`FileType::is_folder`]); written again
@@ -520,7 +505,7 @@ fn register_folders(id: &str, name: &str, file_types: &[FileType]) -> Result<()>
     let exe = std::env::current_exe().map_err(|_| windows::core::Error::from_thread())?;
     let command = format!("\"{}\" \"%1\"", exe.display());
     let key = folder_verb_key(id);
-    let command_key = format!("{key}\\command");
+    let command_key = format!("{key}\\{VERB_COMMAND}");
     let current = read_value(&command_key);
     if !file_types.iter().any(FileType::is_folder) {
         if current.as_deref() == Some(command.as_str()) {
