@@ -43,6 +43,12 @@ pub(crate) fn network() -> Arc<dyn Network> {
 /// Bytes the bound stream pair buffers between the writer and the task.
 const BODY_BUFFER: usize = 64 << 10;
 
+/// How many HTTP/1.1 connections a host may have: no limit, as on the other
+/// platforms' `fetch`. The system's own is 6, which an app's streams held open
+/// (server-sent events, one per window) take up, and every request after them
+/// waits until one ends.
+const CONNECTIONS_PER_HOST: isize = i32::MAX as isize;
+
 /// What the delegate reports to, by session (`true`: the following one)
 /// and task identifier.
 type Tasks = Mutex<FxHashMap<(bool, usize), FetchEvents>>;
@@ -104,13 +110,15 @@ impl UrlSessionNetwork {
     fn new() -> Self {
         let session = |follow| {
             let delegate = Delegate::new(follow);
+            let configuration = NSURLSessionConfiguration::defaultSessionConfiguration();
+            configuration.setHTTPMaximumConnectionsPerHost(CONNECTIONS_PER_HOST);
             // SAFETY: a default configuration (the shared cookie storage
             // and cache, like the shared session) and a delegate; the
             // session keeps the delegate alive and calls it on its own
             // serial queue.
             unsafe {
                 NSURLSession::sessionWithConfiguration_delegate_delegateQueue(
-                    &NSURLSessionConfiguration::defaultSessionConfiguration(),
+                    &configuration,
                     Some(ProtocolObject::from_ref(&*delegate)),
                     None,
                 )
@@ -438,5 +446,44 @@ impl Delegate {
         let this = Self::alloc().set_ivars(DelegateIvars { follow });
         // SAFETY: NSObject's designated initializer.
         unsafe { msg_send![super(this), init] }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{net::TcpListener, time::Duration};
+
+    use super::*;
+
+    /// Streams held open leave room for the next request to the same host.
+    #[test]
+    fn streams_held_open_do_not_stop_the_next_request() {
+        const HELD: usize = 20;
+        let server = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/", server.local_addr().unwrap());
+        let network = UrlSessionNetwork::new();
+        let tasks: Vec<_> = (0..HELD)
+            .map(|_| network.fetch(HttpRequest::new("GET", url.clone()), Box::new(|_| {})))
+            .collect();
+        // None is answered, so each needs a connection of its own.
+        let (tx, rx) = channel();
+        std::thread::spawn(move || {
+            let mut open = Vec::new();
+            for socket in server.incoming() {
+                open.push(socket);
+                if tx.send(()).is_err() {
+                    break;
+                }
+            }
+        });
+        for n in 0..HELD {
+            assert!(
+                rx.recv_timeout(Duration::from_secs(20)).is_ok(),
+                "{n} of {HELD} requests reached the server"
+            );
+        }
+        for task in tasks {
+            task.cancel();
+        }
     }
 }
