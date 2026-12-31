@@ -7,7 +7,8 @@
 //! uploads it again. Here the GPU renders into a Direct3D 12 texture shared
 //! with the backend's Direct3D 11 device, which Direct2D draws as a bitmap
 //! of its own (`CreateBitmapFromDxgiSurface`): no pixel leaves the GPU. The
-//! renderer must be on Direct3D 12, on the backend's adapter.
+//! renderer must be on the backend's adapter, on Direct3D 12 or, for a GPU
+//! view, on Vulkan ([`FromVulkan`]).
 //!
 //! A view keeps up to [`SLOTS`] textures of its frame's size, made as they
 //! are needed. A frame is rendered into one that is neither shown nor read
@@ -25,25 +26,49 @@
 //! neither waits for the other. wgpu moves a texture between states on its
 //! own device (render target, copy source); the window's device does not.
 //!
+//! Vulkan has no such textures to give: there they and the fence are a
+//! Direct3D 11 device's of the view's own, on the same adapter, which Vulkan
+//! imports (`VK_KHR_external_memory_win32`). An image others use belongs to
+//! them until it is taken back: each frame starts by taking its texture from
+//! the outside and ends by giving it there ([`Slot::hand_over`]), which also
+//! puts its pixels in a form every driver of the adapter reads.
+//!
 //! [`ShaderView::show_on_surfaces`]: crate::shader::ShaderView::show_on_surfaces
 
 use std::sync::{
-    Arc,
+    Arc, OnceLock,
     atomic::{AtomicU8, AtomicU64, Ordering},
 };
 
-use windows::Win32::{
-    Foundation::{CloseHandle, GENERIC_ALL, HANDLE},
-    Graphics::{
-        Direct3D12::{
-            D3D12_FENCE_FLAG_SHARED, D3D12_HEAP_FLAG_SHARED, D3D12_HEAP_PROPERTIES,
-            D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_DESC, D3D12_RESOURCE_DIMENSION_TEXTURE2D,
-            D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS,
-            D3D12_RESOURCE_STATE_COMMON, D3D12_TEXTURE_LAYOUT_UNKNOWN, ID3D12Device, ID3D12Fence,
-            ID3D12Resource,
+use ash::vk;
+use windows::{
+    Win32::{
+        Foundation::{CloseHandle, GENERIC_ALL, HANDLE, HMODULE, LUID},
+        Graphics::{
+            Direct3D::D3D_DRIVER_TYPE_UNKNOWN,
+            Direct3D11::{
+                D3D11_BIND_RENDER_TARGET, D3D11_BIND_SHADER_RESOURCE,
+                D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                D3D11_CREATE_DEVICE_PREVENT_INTERNAL_THREADING_OPTIMIZATIONS,
+                D3D11_FENCE_FLAG_SHARED, D3D11_RESOURCE_MISC_SHARED,
+                D3D11_RESOURCE_MISC_SHARED_NTHANDLE, D3D11_SDK_VERSION, D3D11_TEXTURE2D_DESC,
+                D3D11_USAGE_DEFAULT, D3D11CreateDevice, ID3D11Device, ID3D11Device5, ID3D11Fence,
+                ID3D11Texture2D,
+            },
+            Direct3D12::{
+                D3D12_FENCE_FLAG_SHARED, D3D12_HEAP_FLAG_SHARED, D3D12_HEAP_PROPERTIES,
+                D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_DESC, D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+                D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+                D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS, D3D12_RESOURCE_STATE_COMMON,
+                D3D12_TEXTURE_LAYOUT_UNKNOWN, ID3D12Device, ID3D12Fence, ID3D12Resource,
+            },
+            Dxgi::{
+                Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC},
+                CreateDXGIFactory1, IDXGIAdapter1, IDXGIFactory1, IDXGIFactory4, IDXGIResource1,
+            },
         },
-        Dxgi::Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC},
     },
+    core::Interface,
 };
 
 use crate::shader_frame::SharedTexture;
@@ -71,27 +96,60 @@ mod state {
 /// backend signals it after each frame that drew one of the view's
 /// textures.
 struct Fence {
-    fence: ID3D12Fence,
+    fence: RawFence,
     handle: HANDLE,
     /// The value the backend signals after the next frame that draws.
     next: AtomicU64,
 }
 
+/// A fence of the device that makes the textures.
+enum RawFence {
+    D3d12(ID3D12Fence),
+    D3d11(ID3D11Fence),
+}
+
 impl Fence {
-    fn new(raw: &ID3D12Device) -> Option<Fence> {
-        // SAFETY: a fence of the live device, starting at zero.
-        let fence: ID3D12Fence = unsafe { raw.CreateFence(0, D3D12_FENCE_FLAG_SHARED) }
+    fn new(raw: &Raw) -> Option<Fence> {
+        let made = match raw {
+            // SAFETY: a fence of the live device, starting at zero, and a
+            // handle to it, which `Drop` closes.
+            Raw::D3d12(raw) => unsafe {
+                raw.CreateFence(0, D3D12_FENCE_FLAG_SHARED)
+                    .and_then(|fence: ID3D12Fence| {
+                        let handle = raw.CreateSharedHandle(&fence, None, GENERIC_ALL.0, None)?;
+                        Ok((RawFence::D3d12(fence), handle))
+                    })
+            },
+            // SAFETY: as above.
+            Raw::Vulkan(d3d) => unsafe {
+                let mut fence: Option<ID3D11Fence> = None;
+                d3d.CreateFence(0, D3D11_FENCE_FLAG_SHARED, &mut fence)
+                    .and_then(|()| {
+                        let fence = fence.ok_or_else(windows::core::Error::empty)?;
+                        let handle = fence.CreateSharedHandle(None, GENERIC_ALL.0, None)?;
+                        Ok((RawFence::D3d11(fence), handle))
+                    })
+            },
+        };
+        let (fence, handle) = made
             .inspect_err(|e| log::debug!("shaders: no shared fence ({e})"))
-            .ok()?;
-        // SAFETY: a handle to the live fence, which `Drop` closes.
-        let handle = unsafe { raw.CreateSharedHandle(&fence, None, GENERIC_ALL.0, None) }
-            .inspect_err(|e| log::debug!("shaders: the fence cannot be shared ({e})"))
             .ok()?;
         Some(Fence {
             fence,
             handle,
             next: AtomicU64::new(1),
         })
+    }
+
+    /// The value it last passed.
+    fn completed(&self) -> u64 {
+        // SAFETY: a plain query on the live fence.
+        unsafe {
+            match &self.fence {
+                RawFence::D3d12(fence) => fence.GetCompletedValue(),
+                RawFence::D3d11(fence) => fence.GetCompletedValue(),
+            }
+        }
     }
 }
 
@@ -121,6 +179,109 @@ fn raw_device(device: &wgpu::Device) -> Option<ID3D12Device> {
     Some(hal.raw_device().clone())
 }
 
+/// The device that makes a view's textures and fence.
+enum Raw {
+    /// wgpu's own.
+    D3d12(ID3D12Device),
+    /// A Direct3D 11 one on the adapter of wgpu's Vulkan device.
+    Vulkan(ID3D11Device5),
+}
+
+/// Lets a view's textures be made where wgpu is on Vulkan. Keeps the Direct3D
+/// 11 device that makes them, opened with the first, for every size of the
+/// view (`None`: it cannot be had).
+#[derive(Clone, Default)]
+pub(crate) struct FromVulkan(Arc<OnceLock<Option<ID3D11Device5>>>);
+
+impl FromVulkan {
+    fn device(&self, vulkan: &wgpu::Device) -> Option<ID3D11Device5> {
+        self.0
+            .get_or_init(|| {
+                // SAFETY: only read for what it is.
+                let luid = unsafe {
+                    let hal = vulkan.as_hal::<wgpu::hal::api::Vulkan>()?;
+                    hal.enabled_device_extensions()
+                        .contains(&ash::khr::external_memory_win32::NAME)
+                        .then_some(())?;
+                    vulkan_luid(
+                        hal.shared_instance().raw_instance(),
+                        hal.raw_physical_device(),
+                    )?
+                };
+                d3d11_on(luid)
+                    .inspect_err(|e| {
+                        log::debug!("shaders: no Direct3D 11 device for Vulkan's adapter ({e})");
+                    })
+                    .ok()
+            })
+            .clone()
+    }
+}
+
+/// The adapter Direct3D gives `device`.
+fn vulkan_luid(instance: &ash::Instance, device: vk::PhysicalDevice) -> Option<LUID> {
+    let mut id = vk::PhysicalDeviceIDProperties::default();
+    let mut properties = vk::PhysicalDeviceProperties2::default().push_next(&mut id);
+    // SAFETY: a plain query on the live instance's device.
+    unsafe { instance.get_physical_device_properties2(device, &mut properties) };
+    let [a, b, c, d, e, f, g, h] = id.device_luid;
+    (id.device_luid_valid == vk::TRUE).then_some(LUID {
+        LowPart: u32::from_le_bytes([a, b, c, d]),
+        HighPart: i32::from_le_bytes([e, f, g, h]),
+    })
+}
+
+/// A Direct3D 11 device that only makes what others use.
+fn d3d11_on(luid: LUID) -> windows::core::Result<ID3D11Device5> {
+    // SAFETY: plain creation; the adapter is the factory's, the device is
+    // written to a local.
+    unsafe {
+        let factory: IDXGIFactory4 = CreateDXGIFactory1()?;
+        let adapter: IDXGIAdapter1 = factory.EnumAdapterByLuid(luid)?;
+        let mut device: Option<ID3D11Device> = None;
+        D3D11CreateDevice(
+            &adapter,
+            D3D_DRIVER_TYPE_UNKNOWN,
+            HMODULE::default(),
+            // It draws nothing: the driver's worker threads would only idle.
+            D3D11_CREATE_DEVICE_BGRA_SUPPORT
+                | D3D11_CREATE_DEVICE_PREVENT_INTERNAL_THREADING_OPTIMIZATIONS,
+            None,
+            D3D11_SDK_VERSION,
+            Some(&mut device),
+            None,
+            None,
+        )?;
+        device.ok_or_else(windows::core::Error::empty)?.cast()
+    }
+}
+
+/// `instance`'s Vulkan adapter that is the one a window's Direct3D 11 device
+/// is on (DXGI's first), whose device can share textures with it.
+pub(crate) fn vulkan_adapter(instance: &wgpu::Instance) -> Option<wgpu::Adapter> {
+    // SAFETY: plain creation and queries.
+    let window = unsafe {
+        let factory: IDXGIFactory1 = CreateDXGIFactory1().ok()?;
+        factory.EnumAdapters1(0).ok()?.GetDesc1().ok()?.AdapterLuid
+    };
+    pollster::block_on(instance.enumerate_adapters(wgpu::Backends::VULKAN))
+        .into_iter()
+        .find(|adapter| {
+            // SAFETY: only read for what it is.
+            let Some(hal) = (unsafe { adapter.as_hal::<wgpu::hal::api::Vulkan>() }) else {
+                return false;
+            };
+            let luid = vulkan_luid(
+                hal.shared_instance().raw_instance(),
+                hal.raw_physical_device(),
+            );
+            luid == Some(window)
+                && hal
+                    .physical_device_capabilities()
+                    .supports_extension(ash::khr::external_memory_win32::NAME)
+        })
+}
+
 struct Slot {
     handle: HANDLE,
     texture: wgpu::Texture,
@@ -130,6 +291,104 @@ struct Slot {
     serial: u64,
     /// The fence value of the last frame of the backend that drew it.
     released: AtomicU64,
+    /// Vulkan's device, which takes the texture from the outside and gives it
+    /// back around each frame (`None`: Direct3D 12's needs neither).
+    vulkan: Option<wgpu::Device>,
+}
+
+/// One side of a frame on a texture of Vulkan's ([`Slot::hand_over`]).
+#[derive(Clone, Copy, PartialEq)]
+enum Side {
+    Take,
+    Give,
+}
+
+impl Slot {
+    /// Commands that take the texture from the outside, before a frame draws
+    /// into it, or give it there, after. wgpu knows nothing of either: it
+    /// finds and leaves the texture as a render target.
+    fn hand_over(&self, device: &wgpu::Device, side: Side) -> Option<wgpu::CommandBuffer> {
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("nsh shader surface"),
+        });
+        // SAFETY: the barrier is recorded into the open encoder, on the live
+        // texture of the same device, whose layout is the one named: what
+        // wgpu keeps a render target in, or what the other side left it in.
+        unsafe {
+            let hal = device.as_hal::<wgpu::hal::api::Vulkan>()?;
+            let image = self
+                .texture
+                .as_hal::<wgpu::hal::api::Vulkan>()?
+                .raw_handle();
+            let ours = (
+                hal.queue_family_index(),
+                vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
+                vk::AccessFlags::COLOR_ATTACHMENT_READ | vk::AccessFlags::COLOR_ATTACHMENT_WRITE,
+                vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT,
+            );
+            let outside = (
+                vk::QUEUE_FAMILY_EXTERNAL,
+                vk::ImageLayout::GENERAL,
+                vk::AccessFlags::empty(),
+            );
+            let (from, to, stages) = match side {
+                Side::Take => (
+                    outside,
+                    (ours.0, ours.1, ours.2),
+                    (vk::PipelineStageFlags::TOP_OF_PIPE, ours.3),
+                ),
+                Side::Give => (
+                    (ours.0, ours.1, vk::AccessFlags::COLOR_ATTACHMENT_WRITE),
+                    outside,
+                    (ours.3, vk::PipelineStageFlags::BOTTOM_OF_PIPE),
+                ),
+            };
+            let barrier = vk::ImageMemoryBarrier::default()
+                .image(image)
+                .src_queue_family_index(from.0)
+                .dst_queue_family_index(to.0)
+                .old_layout(from.1)
+                .new_layout(to.1)
+                .src_access_mask(from.2)
+                .dst_access_mask(to.2)
+                .subresource_range(vk::ImageSubresourceRange {
+                    aspect_mask: vk::ImageAspectFlags::COLOR,
+                    base_mip_level: 0,
+                    level_count: 1,
+                    base_array_layer: 0,
+                    layer_count: 1,
+                });
+            encoder.as_hal_mut::<wgpu::hal::api::Vulkan, _, _>(|encoder| {
+                let commands = encoder?.raw_handle();
+                hal.raw_device().cmd_pipeline_barrier(
+                    commands,
+                    stages.0,
+                    stages.1,
+                    vk::DependencyFlags::empty(),
+                    &[],
+                    &[],
+                    &[barrier],
+                );
+                Some(())
+            })?;
+        }
+        Some(encoder.finish())
+    }
+
+    /// Commands after which wgpu has the texture as a render target, whatever
+    /// the frame did with it last.
+    fn settle(&self, device: &wgpu::Device) -> wgpu::CommandBuffer {
+        let mut encoder = device.create_command_encoder(&Default::default());
+        encoder.transition_resources(
+            std::iter::empty(),
+            std::iter::once(wgpu::TextureTransition {
+                texture: &self.texture,
+                selector: None,
+                state: wgpu::TextureUses::COLOR_TARGET,
+            }),
+        );
+        encoder.finish()
+    }
 }
 
 impl Drop for Slot {
@@ -153,17 +412,19 @@ pub(crate) struct Surfaces {
     shown: Option<usize>,
     /// Made with the first texture.
     fence: Option<Fence>,
+    from_vulkan: Option<FromVulkan>,
 }
 
 // SAFETY: the handles are NT handles, valid in the whole process and usable
-// from any thread, and Direct3D 12's objects (the fence) are free-threaded;
+// from any thread, and Direct3D 12's objects and Direct3D 11's fences and
+// devices (never its contexts, which nothing here uses) are free-threaded;
 // a view's textures move to the render thread of its GPU views
 // (`crate::gpu`) whole, behind a mutex, and are used by one thread at a
 // time.
 unsafe impl Send for Surfaces {}
 
-/// No shared texture can be made: the device is not Direct3D 12's, or it
-/// refused one (the view reads its frames back then).
+/// No shared texture can be made: the device is not Direct3D 12's (nor a GPU
+/// view's Vulkan one, [`FromVulkan`]), or it refused one (the view reads its frames back then).
 #[derive(Debug)]
 pub(crate) struct Unavailable;
 
@@ -177,18 +438,28 @@ impl Surfaces {
             slots: Vec::with_capacity(SLOTS),
             shown: None,
             fence: None,
+            from_vulkan: None,
         }
+    }
+
+    /// Makes them on Vulkan too, with `from`.
+    pub(crate) fn with_vulkan(mut self, from: Option<FromVulkan>) -> Surfaces {
+        self.from_vulkan = from;
+        self
+    }
+
+    fn raw(&self, device: &wgpu::Device) -> Option<Raw> {
+        if let Some(raw) = raw_device(device) {
+            return Some(Raw::D3d12(raw));
+        }
+        Some(Raw::Vulkan(self.from_vulkan.as_ref()?.device(device)?))
     }
 
     /// A free texture to render into, one the backend's device is done
     /// with, made on `device` while there are fewer than [`SLOTS`];
     /// `Ok(None)` when all are busy.
     pub(crate) fn free(&mut self, device: &wgpu::Device) -> Result<Option<usize>, Unavailable> {
-        // SAFETY: a plain query on the live fence.
-        let completed = self
-            .fence
-            .as_ref()
-            .map_or(0, |f| unsafe { f.fence.GetCompletedValue() });
+        let completed = self.fence.as_ref().map_or(0, Fence::completed);
         let free = self.slots.iter().position(|s| {
             s.state.load(Ordering::Acquire) == state::IDLE
                 && s.released.load(Ordering::Acquire) <= completed
@@ -196,7 +467,7 @@ impl Surfaces {
         if free.is_some() || self.slots.len() == SLOTS {
             return Ok(free);
         }
-        let raw = raw_device(device).ok_or(Unavailable)?;
+        let raw = self.raw(device).ok_or(Unavailable)?;
         if self.fence.is_none() {
             self.fence = Some(Fence::new(&raw).ok_or(Unavailable)?);
         }
@@ -210,10 +481,31 @@ impl Surfaces {
         &self.slots[i].view
     }
 
-    /// The frame `serial` was submitted into slot `i`: ready once the GPU
-    /// did the work submitted so far (heard at a later device poll).
-    pub(crate) fn submitted(&mut self, i: usize, serial: u64, queue: &wgpu::Queue) {
+    /// Submits `frame`, number `serial`, which rendered into slot `i`: ready
+    /// once the GPU did the work submitted so far (heard at a later device
+    /// poll).
+    pub(crate) fn submit(
+        &mut self,
+        i: usize,
+        serial: u64,
+        queue: &wgpu::Queue,
+        frame: wgpu::CommandBuffer,
+    ) {
         let slot = &mut self.slots[i];
+        if let Some(vulkan) = &slot.vulkan {
+            // What is in a texture never drawn into is nothing to take.
+            let take = (slot.serial != 0)
+                .then(|| slot.hand_over(vulkan, Side::Take))
+                .flatten();
+            let give = slot.hand_over(vulkan, Side::Give);
+            queue.submit(
+                take.into_iter()
+                    .chain([frame, slot.settle(vulkan)])
+                    .chain(give),
+            );
+        } else {
+            queue.submit([frame]);
+        }
         slot.serial = serial;
         slot.state.store(state::RENDERING, Ordering::Release);
         let flag = slot.state.clone();
@@ -305,8 +597,10 @@ impl Surfaces {
         let Some(fence) = &self.fence else {
             return;
         };
-        // SAFETY: a plain signal on the live fence.
-        let _ = unsafe { fence.fence.Signal(value) };
+        if let RawFence::D3d12(fence) = &fence.fence {
+            // SAFETY: a plain signal on the live fence.
+            let _ = unsafe { fence.Signal(value) };
+        }
     }
 }
 
@@ -338,9 +632,136 @@ impl Drop for Stall {
     }
 }
 
-/// One shared texture of `width` × `height` pixels on `device`, whose
-/// Direct3D 12 device is `raw`.
-fn slot(device: &wgpu::Device, raw: &ID3D12Device, width: u32, height: u32) -> Option<Slot> {
+/// One shared texture of `width` × `height` pixels on `device`, made by
+/// `raw`.
+fn slot(device: &wgpu::Device, raw: &Raw, width: u32, height: u32) -> Option<Slot> {
+    let (handle, texture) = match raw {
+        Raw::D3d12(raw) => d3d12_texture(device, raw, width, height)?,
+        Raw::Vulkan(d3d) => vulkan_texture(device, d3d, width, height)?,
+    };
+    Some(Slot {
+        handle,
+        view: texture.create_view(&Default::default()),
+        texture,
+        state: Arc::new(AtomicU8::new(state::IDLE)),
+        serial: 0,
+        released: AtomicU64::new(0),
+        vulkan: matches!(raw, Raw::Vulkan(_)).then(|| device.clone()),
+    })
+}
+
+/// What wgpu is told of a texture `size` pixels large.
+fn descriptor(size: wgpu::Extent3d) -> wgpu::TextureDescriptor<'static> {
+    wgpu::TextureDescriptor {
+        label: Some("nsh shader surface"),
+        size,
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: FORMAT,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+            | wgpu::TextureUsages::TEXTURE_BINDING
+            | wgpu::TextureUsages::COPY_SRC,
+        view_formats: &[],
+        texture_binding_view_dimension: None,
+    }
+}
+
+/// A texture of `d3d`'s and its handle, imported into `device`, a Vulkan one
+/// on the same adapter.
+fn vulkan_texture(
+    device: &wgpu::Device,
+    d3d: &ID3D11Device5,
+    width: u32,
+    height: u32,
+) -> Option<(HANDLE, wgpu::Texture)> {
+    let desc = D3D11_TEXTURE2D_DESC {
+        Width: width,
+        Height: height,
+        MipLevels: 1,
+        ArraySize: 1,
+        Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+        SampleDesc: DXGI_SAMPLE_DESC {
+            Count: 1,
+            Quality: 0,
+        },
+        Usage: D3D11_USAGE_DEFAULT,
+        BindFlags: (D3D11_BIND_RENDER_TARGET.0 | D3D11_BIND_SHADER_RESOURCE.0) as u32,
+        CPUAccessFlags: 0,
+        MiscFlags: (D3D11_RESOURCE_MISC_SHARED.0 | D3D11_RESOURCE_MISC_SHARED_NTHANDLE.0) as u32,
+    };
+    let mut made: Option<ID3D11Texture2D> = None;
+    // SAFETY: a texture of the live device, as described above, written to a
+    // local, and a handle to it, which the slot closes on drop.
+    let handle = unsafe {
+        d3d.CreateTexture2D(&desc, None, Some(&mut made))
+            .and_then(|()| {
+                let texture = made.ok_or_else(windows::core::Error::empty)?;
+                let resource: IDXGIResource1 = texture.cast()?;
+                resource.CreateSharedHandle(None, GENERIC_ALL.0, None)
+            })
+    }
+    .inspect_err(|e| log::debug!("shaders: no shared {width}x{height} texture ({e})"))
+    .ok()?;
+    let size = wgpu::Extent3d {
+        width,
+        height,
+        depth_or_array_layers: 1,
+    };
+    let descriptor = descriptor(size);
+    // SAFETY: the handle is a live texture's of a device on the same adapter,
+    // one level and one sample, in `FORMAT`, of the size given; the import
+    // keeps the memory.
+    let imported = unsafe {
+        let hal = device.as_hal::<wgpu::hal::api::Vulkan>()?;
+        hal.texture_from_shared_handle(
+            handle,
+            vk::ExternalMemoryHandleTypeFlags::D3D11_TEXTURE,
+            &wgpu::hal::TextureDescriptor {
+                label: descriptor.label,
+                size,
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: descriptor.dimension,
+                format: FORMAT,
+                usage: wgpu::TextureUses::COLOR_TARGET
+                    | wgpu::TextureUses::RESOURCE
+                    | wgpu::TextureUses::COPY_SRC,
+                memory_flags: wgpu::hal::MemoryFlags::empty(),
+                view_formats: Vec::new(),
+                texture_binding_view_dimension: None,
+            },
+        )
+    };
+    let imported = match imported {
+        Ok(texture) => texture,
+        Err(e) => {
+            log::debug!("shaders: Vulkan does not take the {width}x{height} texture ({e})");
+            // SAFETY: the handle made above, which no slot closes.
+            let _ = unsafe { CloseHandle(handle) };
+            return None;
+        }
+    };
+    // SAFETY: the descriptor says what `imported` is; first used by a render
+    // pass that clears it, as Direct3D 12's below.
+    let texture = unsafe {
+        device.create_texture_from_hal::<wgpu::hal::api::Vulkan>(
+            imported,
+            &descriptor,
+            wgpu::TextureUses::UNINITIALIZED,
+            true,
+        )
+    };
+    Some((handle, texture))
+}
+
+/// A texture of `raw`'s, `device`'s Direct3D 12 device, and its handle.
+fn d3d12_texture(
+    device: &wgpu::Device,
+    raw: &ID3D12Device,
+    width: u32,
+    height: u32,
+) -> Option<(HANDLE, wgpu::Texture)> {
     let desc = D3D12_RESOURCE_DESC {
         Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
         Alignment: 0,
@@ -407,29 +828,200 @@ fn slot(device: &wgpu::Device, raw: &ID3D12Device, width: u32, height: u32) -> O
     let texture = unsafe {
         device.create_texture_from_hal::<wgpu::hal::api::Dx12>(
             hal_texture,
-            &wgpu::TextureDescriptor {
-                label: Some("nsh shader surface"),
-                size,
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: wgpu::TextureDimension::D2,
-                format: FORMAT,
-                usage: wgpu::TextureUsages::RENDER_ATTACHMENT
-                    | wgpu::TextureUsages::TEXTURE_BINDING
-                    | wgpu::TextureUsages::COPY_SRC,
-                view_formats: &[],
-                texture_binding_view_dimension: None,
-            },
+            &descriptor(size),
             wgpu::TextureUses::UNINITIALIZED,
             true,
         )
     };
-    Some(Slot {
-        handle,
-        view: texture.create_view(&Default::default()),
-        texture,
-        state: Arc::new(AtomicU8::new(state::IDLE)),
-        serial: 0,
-        released: AtomicU64::new(0),
-    })
+    Some((handle, texture))
+}
+
+#[cfg(test)]
+mod tests {
+    use windows::Win32::Graphics::Direct3D11::{
+        D3D11_CPU_ACCESS_READ, D3D11_MAP_READ, D3D11_MAPPED_SUBRESOURCE, D3D11_USAGE_STAGING,
+        ID3D11Device1, ID3D11DeviceContext, ID3D11DeviceContext4,
+    };
+
+    use super::*;
+
+    /// A Vulkan device on the adapter of a window's.
+    fn vulkan() -> Option<(wgpu::Device, wgpu::Queue, LUID)> {
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
+            backends: wgpu::Backends::VULKAN,
+            ..wgpu::InstanceDescriptor::new_without_display_handle()
+        });
+        let Some(adapter) = vulkan_adapter(&instance) else {
+            eprintln!("skipped: no Vulkan adapter shares with the window's");
+            return None;
+        };
+        // SAFETY: only read for what it is.
+        let luid = unsafe {
+            let hal = adapter.as_hal::<wgpu::hal::api::Vulkan>()?;
+            vulkan_luid(
+                hal.shared_instance().raw_instance(),
+                hal.raw_physical_device(),
+            )?
+        };
+        let (device, queue) =
+            pollster::block_on(adapter.request_device(&Default::default())).expect("a device");
+        Some((device, queue, luid))
+    }
+
+    /// Red across, green down, and `blue`.
+    fn draw(device: &wgpu::Device, target: &wgpu::TextureView, blue: f64) -> wgpu::CommandBuffer {
+        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: None,
+            source: wgpu::ShaderSource::Wgsl(
+                "override blue: f32;
+                 @vertex fn v(@builtin(vertex_index) i: u32) -> @builtin(position) vec4f {
+                   return vec4f(f32(i & 1) * 4.0 - 1.0, f32(i >> 1) * 4.0 - 1.0, 0.0, 1.0);
+                 }
+                 @fragment fn f(@builtin(position) p: vec4f) -> @location(0) vec4f {
+                   let at = vec2u(p.xy) % 256;
+                   return vec4f(f32(at.x) / 255.0, f32(at.y) / 255.0, blue, 1.0);
+                 }"
+                .into(),
+            ),
+        });
+        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: None,
+            layout: None,
+            vertex: wgpu::VertexState {
+                module: &module,
+                entry_point: None,
+                compilation_options: Default::default(),
+                buffers: &[],
+            },
+            primitive: Default::default(),
+            depth_stencil: None,
+            multisample: Default::default(),
+            fragment: Some(wgpu::FragmentState {
+                module: &module,
+                entry_point: None,
+                compilation_options: wgpu::PipelineCompilationOptions {
+                    constants: &[("blue", blue)],
+                    ..Default::default()
+                },
+                targets: &[Some(FORMAT.into())],
+            }),
+            multiview_mask: None,
+            cache: None,
+        });
+        let mut encoder = device.create_command_encoder(&Default::default());
+        {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: None,
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: target,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            pass.set_pipeline(&pipeline);
+            pass.draw(0..3, 0..1);
+        }
+        encoder.finish()
+    }
+
+    /// The pixels of `shared` as `window`, the backend's device, reads them,
+    /// which then signals that it did.
+    fn read(window: &ID3D11Device5, shared: &SharedTexture) -> Vec<[u8; 4]> {
+        // SAFETY: the view's live texture and fence by their handles, copied
+        // into a texture of the device's own, which is mapped while read.
+        unsafe {
+            let context: ID3D11DeviceContext = window.GetImmediateContext().unwrap();
+            let texture: ID3D11Texture2D = window
+                .cast::<ID3D11Device1>()
+                .unwrap()
+                .OpenSharedResource1(HANDLE(shared.texture))
+                .unwrap();
+            let mut desc = D3D11_TEXTURE2D_DESC::default();
+            texture.GetDesc(&mut desc);
+            desc.Usage = D3D11_USAGE_STAGING;
+            desc.BindFlags = 0;
+            desc.MiscFlags = 0;
+            desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ.0 as u32;
+            let mut staging: Option<ID3D11Texture2D> = None;
+            window
+                .CreateTexture2D(&desc, None, Some(&mut staging))
+                .unwrap();
+            let staging = staging.unwrap();
+            context.CopyResource(&staging, &texture);
+            let mut fence: Option<ID3D11Fence> = None;
+            window
+                .OpenSharedFence(HANDLE(shared.fence), &mut fence)
+                .unwrap();
+            (context.cast::<ID3D11DeviceContext4>().unwrap())
+                .Signal(&fence.unwrap(), shared.value)
+                .unwrap();
+            let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+            context
+                .Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
+                .unwrap();
+            let pixels = (0..shared.height as usize)
+                .flat_map(|y| {
+                    let row = mapped.pData.cast::<u8>().add(y * mapped.RowPitch as usize);
+                    std::slice::from_raw_parts(row.cast::<[u8; 4]>(), shared.width as usize)
+                })
+                .copied()
+                .collect();
+            context.Unmap(&staging, 0);
+            pixels
+        }
+    }
+
+    /// The window's device reads what Vulkan drew, frame after frame on the
+    /// same textures, at sizes a driver may lay out differently.
+    #[test]
+    fn vulkans_frames_reach_the_windows_device() {
+        let Some((device, queue, luid)) = vulkan() else {
+            return;
+        };
+        let window = d3d11_on(luid).expect("a window's device");
+        let from = FromVulkan::default();
+        let mut serial = 0;
+        for (width, height) in [(61, 37), (3840, 2160)] {
+            let mut surfaces = Surfaces::new(width, height).with_vulkan(Some(from.clone()));
+            let mut seen = std::collections::BTreeSet::new();
+            for n in 0..2 * SLOTS as u32 {
+                let i = surfaces
+                    .free(&device)
+                    .expect("shared textures")
+                    .expect("the window's device let one go");
+                let blue = n as u8 * 40;
+                let frame = draw(&device, surfaces.view(i), f64::from(blue) / 255.0);
+                serial += 1;
+                surfaces.submit(i, serial, &queue, frame);
+                device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+                assert!(surfaces.collect(), "the frame shows");
+                let shared = surfaces.shown().expect("shown");
+                seen.insert(shared.texture as usize);
+                let pixels = read(&window, &shared);
+                let wrong = pixels.iter().enumerate().find(|(at, p)| {
+                    let (x, y) = (*at as u32 % width, *at as u32 / width);
+                    **p != [blue, (y % 256) as u8, (x % 256) as u8, 255]
+                });
+                assert_eq!(wrong, None, "frame {n} at {width}x{height}");
+            }
+            assert!(seen.len() <= SLOTS && seen.len() > 1, "textures come back");
+        }
+    }
+
+    /// A view that did not ask is told there are none, and reads back.
+    #[test]
+    fn a_vulkan_device_shares_only_when_asked() {
+        let Some((device, ..)) = vulkan() else {
+            return;
+        };
+        assert!(Surfaces::new(8, 8).free(&device).is_err());
+    }
 }

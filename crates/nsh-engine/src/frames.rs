@@ -360,6 +360,10 @@ pub(crate) struct FrameTarget {
     /// Its frames go to surfaces ([`Self::show_on_surfaces`]).
     #[cfg(any(target_vendor = "apple", windows))]
     on_surfaces: bool,
+    /// Surfaces may be made for a Vulkan device
+    /// ([`Self::share_from_vulkan`]).
+    #[cfg(windows)]
+    from_vulkan: Option<crate::shader_surfaces::FromVulkan>,
     /// The surfaces, once a frame was rendered into one.
     #[cfg(any(target_vendor = "apple", windows))]
     surfaces: Option<crate::shader_surfaces::Surfaces>,
@@ -603,6 +607,15 @@ impl FrameTarget {
         true
     }
 
+    /// Lets its frames go to surfaces where the device is Vulkan's too. A
+    /// surface belongs to the window's device once its frame is submitted,
+    /// so only for a view whose frames nothing on the device reads again
+    /// ([`Self::shown_texture`]).
+    #[cfg(windows)]
+    pub(crate) fn share_from_vulkan(&mut self) {
+        self.from_vulkan.get_or_insert_default();
+    }
+
     /// The format the next frame of `width` × `height` pixels is rendered
     /// in: a surface's where its frames go to surfaces, else `format`'s;
     /// `None` when every surface is busy (the frame is skipped). A device
@@ -626,7 +639,12 @@ impl FrameTarget {
                 if let Some(old) = self.surfaces.take().filter(|s| s.shown_texture().is_some()) {
                     self.previous = Some(old);
                 }
-                self.surfaces = Some(crate::shader_surfaces::Surfaces::new(width, height));
+                #[cfg(windows)]
+                let surfaces = crate::shader_surfaces::Surfaces::new(width, height)
+                    .with_vulkan(self.from_vulkan.clone());
+                #[cfg(not(windows))]
+                let surfaces = crate::shader_surfaces::Surfaces::new(width, height);
+                self.surfaces = Some(surfaces);
             }
             match self.surfaces.as_mut().expect("surfaces").free(device) {
                 Ok(Some(_)) => return Some(crate::shader_surfaces::FORMAT),
@@ -737,11 +755,12 @@ impl FrameTarget {
             #[cfg(windows)]
             Destination::Surface(i) => {
                 write(queue, &writes);
-                queue.submit([encoder.finish()]);
-                self.surfaces
-                    .as_mut()
-                    .expect("surfaces")
-                    .submitted(i, self.serial, queue);
+                self.surfaces.as_mut().expect("surfaces").submit(
+                    i,
+                    self.serial,
+                    queue,
+                    encoder.finish(),
+                );
                 return;
             }
             // A GPU view's frame (see [`Self::acquire`]), presented once
@@ -884,6 +903,10 @@ impl FrameTarget {
             self.on_surfaces = false;
             self.surfaces = None;
             self.previous = None;
+        }
+        #[cfg(windows)]
+        {
+            self.from_vulkan = None;
         }
         #[cfg(target_os = "android")]
         self.drop_window();

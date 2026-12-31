@@ -3779,6 +3779,8 @@ In `prepare`, a renderer can borrow the original wgpu adapter and instance with 
 
 The renderer implements `GpuRenderer` from the `nsh-gpu` crate, which re-exports `wgpu`. It builds its pipelines once in `prepare`, takes its props in `set_prop`, and encodes a frame into `frame.target()` in `render`. A frame is rendered when a prop, the view's size or its scale changed, and on every display frame while `animating()` returns `true`. `frame.emit(name, data)` sends an event: `pick` reaches `onPick`.
 
+A renderer that shares its drawing code with another program, such as an exporter, can name the graphics API that program uses in `preferred_backend()`, so that both draw alike. The first GPU view of a window decides; where the API cannot show frames in the window directly, NSH opens the platform's usual one. `cx.adapter()` in `prepare` tells which was opened.
+
 On native platforms, a panic in a renderer is logged and stops that renderer alone: its view usually keeps the last frame until it is mounted again, and the other GPU views keep drawing.
 
 ```tsx tabs
