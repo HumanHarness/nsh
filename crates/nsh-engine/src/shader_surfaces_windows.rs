@@ -847,6 +847,7 @@ mod tests {
 
     /// A Vulkan device on the adapter of a window's.
     fn vulkan() -> Option<(wgpu::Device, wgpu::Queue, LUID)> {
+        let _one = crate::shader::opening(wgpu::Backends::VULKAN);
         let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
             backends: wgpu::Backends::VULKAN,
             ..wgpu::InstanceDescriptor::new_without_display_handle()

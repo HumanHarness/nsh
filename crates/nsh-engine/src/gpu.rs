@@ -97,7 +97,7 @@ struct Device {
     /// It finished a frame before it was lost, if it was.
     finished: Arc<AtomicBool>,
     /// Shared with renderers during preparation and used for Android surfaces.
-    instance: wgpu::Instance,
+    instance: Arc<wgpu::Instance>,
     adapter: wgpu::Adapter,
     vulkan_guard: Option<Arc<crate::vulkan_guard::VulkanGuard>>,
 }
@@ -117,15 +117,27 @@ fn open_device(
         .collect();
     let mut last = None;
     for (i, &backends) in order.iter().enumerate() {
-        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
-            backends,
-            // Release-build flags in every build: keep indirect-call
-            // validation (renderers are app code), but never enable backend
-            // validation layers; D3D12's debug layer is process-wide and
-            // removes the shaders' existing device.
-            flags: wgpu::InstanceFlags::VALIDATION_INDIRECT_CALL.with_env(),
-            ..wgpu::InstanceDescriptor::new_without_display_handle()
+        // A surface each has its views' device, all on one Vulkan instance:
+        // a second one takes some 200 ms again on Windows.
+        let mut opening = crate::shader::opening(backends);
+        let shared = opening
+            .as_deref_mut()
+            .filter(|_| backends == wgpu::Backends::VULKAN);
+        let open = shared.as_ref().and_then(|shared| shared.upgrade());
+        let instance = open.unwrap_or_else(|| {
+            Arc::new(wgpu::Instance::new(wgpu::InstanceDescriptor {
+                backends,
+                // Release-build flags in every build: keep indirect-call
+                // validation (renderers are app code), but never enable backend
+                // validation layers; D3D12's debug layer is process-wide and
+                // removes the shaders' existing device.
+                flags: wgpu::InstanceFlags::VALIDATION_INDIRECT_CALL.with_env(),
+                ..wgpu::InstanceDescriptor::new_without_display_handle()
+            }))
         });
+        if let Some(shared) = shared {
+            *shared = Arc::downgrade(&instance);
+        }
         let adapter =
             match pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
                 power_preference: crate::shader::power_preference(
@@ -2312,7 +2324,7 @@ mod tests {
                 assert!(std::ptr::eq(cx.device(), &self.0.device));
                 assert!(std::ptr::eq(cx.queue(), &self.0.queue));
                 assert!(std::ptr::eq(cx.adapter().unwrap(), &self.0.adapter));
-                assert!(std::ptr::eq(cx.instance().unwrap(), &self.0.instance));
+                assert!(std::ptr::eq(cx.instance().unwrap(), &*self.0.instance));
                 self.1.fetch_add(1, Ordering::Relaxed);
             }
 
@@ -2358,14 +2370,18 @@ mod tests {
             fn render(&mut self, _: &mut GpuFrame<'_>) {}
         }
 
-        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
-            backends: wgpu::Backends::VULKAN,
-            ..wgpu::InstanceDescriptor::new_without_display_handle()
-        });
-        #[cfg(windows)]
-        let there = crate::shader_surfaces::vulkan_adapter(&instance).is_some();
-        #[cfg(not(windows))]
-        let there = pollster::block_on(instance.request_adapter(&Default::default())).is_ok();
+        let there = {
+            let _one = crate::shader::opening(wgpu::Backends::VULKAN);
+            let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
+                backends: wgpu::Backends::VULKAN,
+                ..wgpu::InstanceDescriptor::new_without_display_handle()
+            });
+            #[cfg(windows)]
+            let there = crate::shader_surfaces::vulkan_adapter(&instance).is_some();
+            #[cfg(not(windows))]
+            let there = pollster::block_on(instance.request_adapter(&Default::default())).is_ok();
+            there
+        };
         if !there {
             eprintln!("skipped: no Vulkan here");
             return;
@@ -2376,6 +2392,23 @@ mod tests {
         views.set(1, Some(source));
         let backend = backend.recv_timeout(Duration::from_secs(20)).unwrap();
         assert_eq!(backend, wgpu::Backend::Vulkan);
+    }
+
+    #[test]
+    fn surfaces_open_their_vulkan_devices_on_one_instance() {
+        let open = || open_device(Some(wgpu::Backend::Vulkan), None, &ToRender::default());
+        let (first, second) = std::thread::scope(|s| {
+            let other = s.spawn(open);
+            (open(), other.join().unwrap())
+        });
+        let (Some(first), Some(second)) = (first, second) else {
+            return;
+        };
+        if first.adapter.get_info().backend != wgpu::Backend::Vulkan {
+            eprintln!("skipped: no Vulkan here");
+            return;
+        }
+        assert!(Arc::ptr_eq(&first.instance, &second.instance));
     }
 
     #[test]

@@ -41,7 +41,9 @@ handle) and `crates/nsh-engine/src/gpu.rs` (the runtime) are the reference; this
   renders into a `FrameTarget` (`frames.rs`, the shaders' frame targets), whose lock is held only to pick a destination
   and to submit, never while the renderer encodes. A view with no destination free (the GPU is behind) waits for the
   next tick: the main thread never waits for the GPU or a renderer. Events the renderer emits come back with
-  `take_events` and reach the view's `NativeEvent` listeners. A surface left without views closes its device after a
+  `take_events` and reach the view's `NativeEvent` listeners. Surfaces whose views draw on Vulkan alone share one
+  instance (`shader::opening`): another costs some 200 ms on Windows, and one device is opened at a time in the process,
+  as Vulkan's loader before 1.4.345 can crash when two are. A surface left without views closes its device after a
   while and gives its memory back; the next view opens another, so a renderer never relies on an earlier one's device.
   Renderers that are driven by external threads (such as a media clock or off-screen producer) clone
   [`GpuContext::waker`] in `prepare` and call `GpuWaker::wake()` to schedule a single frame on demand without setting
