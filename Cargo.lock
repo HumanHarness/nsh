@@ -3804,6 +3804,7 @@ dependencies = [
 name = "nsh-engine"
 version = "0.11.1"
 dependencies = [
+ "ash",
  "block2",
  "crossbeam-channel",
  "env_filter",

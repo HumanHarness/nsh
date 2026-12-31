@@ -31,7 +31,7 @@ net = ["dep:ureq"]
 # `shader`: the native backends' shader renderer (`shader`) and GPU views'
 # runtime (`gpu`), on wgpu. Without it both have the same API and find no
 # GPU, so shader views and GPU views draw nothing.
-shader = ["dep:wgpu", "dep:nsh-gpu", "dep:pollster", "nsh-core/shader", "dep:objc2-metal", "dep:objc2-core-foundation", "dep:block2", "dep:windows"]
+shader = ["dep:wgpu", "dep:nsh-gpu", "dep:pollster", "nsh-core/shader", "dep:objc2-metal", "dep:objc2-core-foundation", "dep:block2", "dep:windows", "dep:ash"]
 
 # The native WebSocket client (tokio-tungstenite, rustls). Without it
 # `connect` of `websocket` rejects with ERR_FEATURE_UNAVAILABLE_ON_PLATFORM.
@@ -79,7 +79,8 @@ libc.workspace = true
 # Direct3D 11 (`shader`; the type is in the API with or without it).
 [target.'cfg(windows)'.dependencies]
 windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_System_ProcessStatus", "Win32_System_Threading"] }
-windows = { workspace = true, optional = true, features = ["Win32_Graphics_Direct3D12", "Win32_Graphics_Dxgi_Common", "Win32_Security"] }
+windows = { workspace = true, optional = true, features = ["Win32_Graphics_Direct3D", "Win32_Graphics_Direct3D11", "Win32_Graphics_Direct3D12", "Win32_Graphics_Dxgi", "Win32_Graphics_Dxgi_Common", "Win32_Security"] }
+ash = { workspace = true, optional = true }
 
 [dev-dependencies]
 # The shader tests compile the apps' WGSL (nsh-core `shader`).

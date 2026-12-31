@@ -44,7 +44,7 @@
 
 use std::{
     borrow::Cow,
-    sync::{Arc, Condvar, Mutex, OnceLock, PoisonError, atomic::Ordering, mpsc},
+    sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError, Weak, atomic::Ordering, mpsc},
     time::{Duration, Instant},
 };
 
@@ -344,6 +344,20 @@ fn broken_vulkan(adapter: &wgpu::AdapterInfo) -> bool {
         && (adapter.name.contains("PowerVR Rogue GE8") || adapter.name.contains("BXM-8-256"))
 }
 
+/// The Vulkan instance GPU views share, while any of them has a device.
+static VULKAN: Mutex<Weak<wgpu::Instance>> = Mutex::new(Weak::new());
+
+/// Held while a device is opened on `backends`, from its instance's first
+/// look for GPUs on, if Vulkan is one of them: in Vulkan's loader before
+/// 1.4.345 that look frees the drivers that found none, which another thread
+/// opening a device walks at that moment, and the process ends.
+pub(crate) fn opening(
+    backends: wgpu::Backends,
+) -> Option<MutexGuard<'static, Weak<wgpu::Instance>>> {
+    (backends.contains(wgpu::Backends::VULKAN))
+        .then(|| VULKAN.lock().unwrap_or_else(PoisonError::into_inner))
+}
+
 impl Renderer {
     /// Opens a GPU device, blocking (tens of milliseconds: off the main
     /// thread, [`Self::open`]); `None` when there is none, which the log
@@ -365,6 +379,7 @@ impl Renderer {
         let mut last = None;
         let order = backend_order();
         for (i, &backends) in order.iter().enumerate() {
+            let _one = opening(backends);
             let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
                 backends,
                 // None, in debug builds as in release ones (wgpu's `WGPU_*`

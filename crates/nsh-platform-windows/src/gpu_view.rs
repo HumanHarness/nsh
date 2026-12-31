@@ -7,10 +7,11 @@
 //! starts the render thread and opens its device there: the UI thread never
 //! waits for it). Its frames go to textures shared with the window's
 //! Direct3D 11 device ([`GpuViews::show_on_surfaces`]) where the render
-//! device is Direct3D 12's: each new frame's texture is opened on the
-//! window's device and drawn as it is, no pixel leaving the GPU, as a
-//! shader's are ([`crate::shader::open`]; the fence is signalled once the
-//! frame that drew it is submitted, [`crate::shader::signal_drawn`]). A
+//! device is Direct3D 12's, or Vulkan's where a renderer prefers it: each
+//! new frame's texture is opened on the window's device and drawn as it is,
+//! no pixel leaving the GPU, as a shader's are ([`crate::shader::open`]; the
+//! fence is signalled once the frame that drew it is submitted,
+//! [`crate::shader::signal_drawn`]). A
 //! texture that cannot be opened (another adapter, a driver without shared
 //! fences) sends the view back to reading its frames back ([`reveal`]),
 //! copied into a bitmap ([`crate::shader::upload`]). Bitmaps are made again

@@ -142,6 +142,8 @@ naga = { version = "31", default-features = false, features = ["wgsl-in"] }
 # The native backends' shader renderer (`nsh_engine::shader`), the version GPUI uses:
 # WGSL only, each OS's own GPU API (and GL where Vulkan may be missing).
 wgpu = { version = "31", default-features = false, features = ["std", "wgsl", "dx12", "metal", "vulkan", "gles"] }
+# Raw Vulkan beside wgpu's (its version): Windows' shared textures.
+ash = { version = "0.38", default-features = false }
 pollster = "0.4"
 proc-macro2 = "1"
 quote = "1"

@@ -86,6 +86,23 @@ mod web;
 /// renderer: its view usually keeps the last frame and draws no other until it
 /// is given a new renderer. The surface's other GPU views go on.
 pub trait GpuRenderer: Send + 'static {
+    /// The graphics API the renderer would rather draw with, one of the
+    /// platform's; by default the one NSH opens there. An app whose drawings
+    /// also come out of a program of its own (an exporter, a server) names
+    /// the API that program uses, and both draw alike.
+    ///
+    /// A wish: the views of a surface share one device, which the first of
+    /// them to be mounted opens, and where that API has no device that can
+    /// show frames in the window without copying them back, the platform's
+    /// own order decides. [`GpuContext::adapter`] tells what was opened. The
+    /// web has WebGPU alone.
+    fn preferred_backend() -> Option<wgpu::Backend>
+    where
+        Self: Sized,
+    {
+        None
+    }
+
     /// Called once the device is open, before the first frame: build the
     /// pipelines, buffers and textures here.
     fn prepare(&mut self, cx: &GpuContext<'_>) {
@@ -518,7 +535,10 @@ impl<'a> GpuFrame<'a> {
 }
 
 /// A renderer's factory, as [`GpuSource`]s carry it.
-type Make = Arc<dyn Fn() -> Box<dyn GpuRenderer> + Send + Sync>;
+struct Make {
+    make: Box<dyn Fn() -> Box<dyn GpuRenderer> + Send + Sync>,
+    backend: Option<wgpu::Backend>,
+}
 
 /// The source of renderers `make` makes: a view mounted with it makes one.
 pub fn renderer_source<R: GpuRenderer>(make: impl Fn() -> R + Send + Sync + 'static) -> GpuSource {
@@ -526,14 +546,23 @@ pub fn renderer_source<R: GpuRenderer>(make: impl Fn() -> R + Send + Sync + 'sta
     // only apps that make renderers link.
     #[cfg(target_arch = "wasm32")]
     web::install();
-    let make: Make = Arc::new(move || Box::new(make()));
-    GpuSource::new(make)
+    GpuSource::new(Make {
+        make: Box::new(move || Box::new(make())),
+        backend: R::preferred_backend(),
+    })
 }
 
 /// A renderer of `source` ([`renderer_source`]); `None` for a source of
 /// something else.
 pub fn make_renderer(source: &GpuSource) -> Option<Box<dyn GpuRenderer>> {
-    source.downcast_ref::<Make>().map(|make| make())
+    source.downcast_ref::<Make>().map(|m| (m.make)())
+}
+
+/// What `source`'s renderers say of [`GpuRenderer::preferred_backend`]
+/// (runtime internal).
+#[doc(hidden)]
+pub fn preferred_backend(source: &GpuSource) -> Option<wgpu::Backend> {
+    source.downcast_ref::<Make>()?.backend
 }
 
 /// GPU renderers on a UI set's registry: what an app's crate calls from

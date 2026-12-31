@@ -203,6 +203,12 @@ pass between them.
   `frame()` stays empty, and `set_input_from_frame` copies on the GPU as on Apple. A texture the backend cannot open
   (another adapter, a device without shared fences) sends the view back to reading frames back
   (`show_on_surfaces(false)`), and a running transition shows what it started from until its first frame read back.
+  A GPU view whose renderer prefers Vulkan (`docs/dev/gpu-views.md`) gets the same from a Vulkan device
+  (`FromVulkan`): the textures and the fence are made by a Direct3D 11 device of the view's own on that adapter, found
+  by LUID, and imported with `VK_KHR_external_memory_win32`. Each frame is submitted between two barriers of ours that
+  take the texture from `VK_QUEUE_FAMILY_EXTERNAL` and give it back, so what the window's device reads is defined and
+  the driver writes out any compression of its own. Shader views do not: they read their last frame again on the GPU
+  (`set_input_from_frame`), and their renderer opens Direct3D 12 first.
 - **Frame pacing.** `wants_frame` is true while something it reads changed, while it is animated and not paused, or
   while a frame is on its way back. Backends call `render` on their frame clock only while it is true, at most once
   per display frame. A fill's `frameRate` limits GPU submissions driven solely by `nsh.time`, using the same
